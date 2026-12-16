@@ -24,24 +24,29 @@ let
   types = lib.types;
 
   # The by-name packages take their pins as arguments rather than importing them, so building the default
-  # package here means passing them in. Each model line reads only its own tools pin, which is why there are
-  # two: moving one must not re-run the other line's packs.
+  # package here means passing them in. The GGUF model lines run the packs from the strata-tools pin; the
+  # Qwen4-35B-A3B package runs no pack and needs none.
   strataLlamaCpp = import ../../pkgs/by-name/st/strata/llama.cpp.nix {
     inherit (pkgs) fetchurl stdenvNoCC;
   };
   strataTools = pkgs.callPackage ../../pkgs/by-name/st/strata-tools/package.nix { };
-  strataDsv41Tools = pkgs.callPackage ../../pkgs/by-name/st/strata-dsv41-tools/package.nix { };
   strataModelArgs = {
     inherit strataTools strataLlamaCpp;
   };
-  strataDs4ModelArgs = {
-    inherit strataDsv41Tools;
+  # the Qwen4 package converts its tokenizer with strata_tokenizer.py from the tools pin; no pack, no llama.cpp
+  qwen4ModelArgs = {
+    inherit strataTools;
   };
 
   # services.strata.model names a size and this picks the by-name package carrying it and its family. The
   # engine package takes a model package rather than a string - a by-name package may only use its arguments -
-  # so the choice lands here, and the family decides whether services.strata.mtp is used at all.
+  # so the choice lands here, and the family decides whether services.strata.mtp is used at all. The DSV41_*
+  # sets are not listed: v0.2.33 removed the strata-dsv41 engine, so those packages can no longer be served.
   modelPackages = {
+    QWEN4_35B_A3B_BALANCED = {
+      package = "strata-model-qwen4-35b-a3b-balanced";
+      family = "qwen4";
+    };
     Q2_0 = {
       package = "strata-model-q2-0";
       family = "qwen35_ista";
@@ -66,24 +71,9 @@ let
       package = "strata-model-gyro-m";
       family = "qwen35moe";
     };
-    DSV41_IQ1_M = {
-      package = "strata-model-ds4-iq1-m";
-      family = "deepseek41";
-    };
-    DSV41_IQ2_XXS = {
-      package = "strata-model-ds4-iq2-xxs";
-      family = "deepseek41";
-    };
-    DSV41_IQ2_XS = {
-      package = "strata-model-ds4-iq2-xs";
-      family = "deepseek41";
-    };
-    DSV41_UD_Q8_K_XL = {
-      package = "strata-model-ds4-ud-q8-k-xl";
-      family = "deepseek41";
-    };
   };
-  deepseek = modelPackages.${cfg.model}.family == "deepseek41";
+  family = modelPackages.${cfg.model}.family;
+  qwen4 = family == "qwen4";
 
   # The longest context the model was trained on. Past it the rotary angles have to be rescaled, and
   # setup.py's answer is yarn at the final-over-trained factor.
@@ -99,21 +89,9 @@ let
     // (lib.optionalAttrs (cfg.ioPrefetch != null) {
       STRATA_IO_PREFETCH = if cfg.ioPrefetch then "1" else "0";
     })
-    # read by the server rather than the engine: +5 on an APU since v0.2.2 so the desktop keeps its CPU share
+    # read by the server rather than the engine: +5 on an APU so the desktop keeps its CPU share
     // (lib.optionalAttrs (cfg.engineNice != null) {
       STRATA_ENGINE_NICE = toString cfg.engineNice;
-    })
-    # DeepSeek only: a conversation displaced by another request is set aside at its checkpoints and taken
-    # back, so returning to one does not repay its prompt. This package has to name the folder: the engine's
-    # default is <pack>/slots, and $out/pack is a read-only symlink.
-    // (lib.optionalAttrs deepseek {
-      STRATA_DS4_SLOT_DIR = "${cfg.stateDir}/ds4-slots";
-    })
-    // (lib.optionalAttrs (cfg.keepConversations != null) {
-      STRATA_DS4_SLOT_KEEP = if cfg.keepConversations then "1" else "0";
-    })
-    // (lib.optionalAttrs (cfg.conversationSlotsGb != null) {
-      STRATA_DS4_SLOT_GB = toString cfg.conversationSlotsGb;
     });
 
   # A server-side switch rather than engine environment: strata_control/hipblaslt_tuning.py reads this config
@@ -139,7 +117,8 @@ let
           --argjson model '${builtins.toJSON cfg.modelName}' \
           --argjson roles '${builtins.toJSON cfg.gpuRoles}' \
           --argjson ctx '${builtins.toJSON cfg.maxContext}' \
-          --argjson rope '${if deepseek then "false" else "true"}' \
+          --arg ctxflag '${if qwen4 then "--max-ctx" else "--max-context"}' \
+          --argjson rope '${if qwen4 then "false" else "true"}' \
           --argjson trained '${toString trainedContext}' \
           --argjson ready '${builtins.toJSON cfg.engineReady}' \
           '# rewrite one flag: drop every occurrence of it and the value that follows it, then append
@@ -150,11 +129,11 @@ let
                  | select($a[$i] != $name and ($i == 0 or $a[$i - 1] != $name))
                  | $a[$i] ]
                + [ $name, $val ];
-           # the context flags: --max-context, plus the yarn scaling setup.py adds past the trained length
-           # unless the args already choose a rope method. $rope is false for DeepSeek-V4.1, whose engine has
-           # no rope flag at all.
+           # the context flags: the family's context flag (--max-context for the main engine, --max-ctx for
+           # strata-q4-lite), plus the yarn scaling setup.py adds past the trained length unless the args
+           # already choose a rope method. $rope is false for the Qwen4 family, whose engine has no rope flag.
            def context_args($tokens; $trained; $rope):
-             [ [ "--max-context", ($tokens | tostring) ] ]
+             [ [ $ctxflag, ($tokens | tostring) ] ]
              + (if $rope and $tokens > $trained and (any(.[]; . == "--rope-scaling") | not)
                 then [ [ "--rope-scaling", "yarn" ], [ "--rope-scale", ($tokens / $trained | tostring) ] ]
                 else []
@@ -204,17 +183,29 @@ in
       type = types.package;
       default = pkgs.callPackage ../../pkgs/by-name/st/strata/package.nix {
         inherit (cfg)
+          backend
           hipArchs
+          cudaArchs
           mtp
-          prefillMmq
           ;
         model = pkgs.callPackage ../../pkgs/by-name/st/${modelPackages.${cfg.model}.package}/package.nix (
-          if deepseek then strataDs4ModelArgs else strataModelArgs
+          if qwen4 then qwen4ModelArgs else strataModelArgs
         );
       };
-      description = "The Strata package to serve: the engine, the two picture readers and the server, assembled
+      description = "The Strata package to serve: the engines, the two picture readers and the server, assembled
         over the model package services.strata.model selects and services.strata.mtp. Set this to a package built
         for the card in the machine, or to the flake's own package.";
+    };
+
+    backend = lib.mkOption {
+      type = types.enum [
+        "hip"
+        "cuda"
+      ];
+      default = "hip";
+      description = "The GPU backend the default package is built for: \"hip\" for AMD (ROCm from nixpkgs, the
+        default) and \"cuda\" for NVIDIA (cudaPackages, the sm targets of services.strata.cudaArchs). Only used to
+        build the default package, so override services.strata.package for a hand-built one.";
     };
 
     hipArchs = lib.mkOption {
@@ -224,50 +215,52 @@ in
         "gfx1151"
         "gfx1201"
       ]; # the package's own default
-      example = [
-        "gfx1100"
-        "gfx1201"
-      ];
-      description = "The HIP target list the default package is compiled for, one architecture per entry. Only
-        used to build the default package, so override services.strata.package when the machine's card is a
-        different one.";
+      example = [ "gfx1201" ];
+      description = "The HIP target list the default package is compiled for, one gfx architecture per entry
+        (backend \"hip\"). gfx1201 is the Radeon RX 9070 / 9070 XT; the list is validated by the source's own
+        engine/cmake/hip_backend.cmake - gfx1100 and gfx1201 by the maintainers, gfx1101 / gfx1200 / gfx1151 by
+        their owners, the rest build with a warning. Only used to build the default package, so override
+        services.strata.package when the machine's card is a different one.";
+    };
+
+    cudaArchs = lib.mkOption {
+      type = types.listOf types.str;
+      default = [
+        "80"
+        "90"
+        "120"
+      ]; # the package's own default
+      example = [ "89" ];
+      description = "The CUDA target list (sm_ numbers) the default package is compiled for when
+        services.strata.backend is \"cuda\". Only used to build the default package.";
     };
 
     model = lib.mkOption {
       type = types.enum (lib.attrNames modelPackages);
-      default = "IQ2_XS";
+      default = "QWEN4_35B_A3B_BALANCED";
       example = "IQ3_S";
       description = "Which model to serve. It picks the model package the default package is assembled over -
-        pkgs/by-name/st/strata-model-<size>/, carrying that size's pinned GGUF shards, the pack and tokenizer cut
-        from them, and the image encoder - so switching size keeps the engine, both picture readers and the draft
-        layer cached. The experts want memory (IQ2_XS 48 GB of RAM, IQ3_XXS 60, IQ3_S 62, Gyro-S 27.6 and Gyro-M
-        35 of VRAM and RAM together), so the machine must have that much. A DSV41_* size is DeepSeek-V4.1-Flash: a
-        different engine binary, four shards plus a 110 GB n-gram table that stays on the disk, and the drafter
-        inside that pack instead of services.strata.mtp - IQ1_M wants 32 GB of RAM and IQ2_XXS 40, but IQ2_XS 64
-        and UD_Q8_K_XL 137, and the files want 262 GB and 618 GB of disk. To serve a model package the flake does
-        not carry, set services.strata.package to one assembled over it.";
+        pkgs/by-name/st/strata-model-<size>/, carrying that size's pinned files (the pack and tokenizer cut
+        from the GGUF shards, or the Qwen4 .strata file with its PLE table, MTP sidecar and tokenizer) - so
+        switching size keeps the engines and both picture readers cached. QWEN4_35B_A3B_BALANCED wants a 24 GB card
+        (on a smaller one the experts that do not fit run from system RAM) and ~37 GB of disk; the older sizes
+        want IQ2_XS 48 GB of RAM, IQ3_XXS 60, IQ3_S 62, Gyro-S 27.6 and Gyro-M 35 of VRAM and RAM together. The
+        DSV41_* sizes are not offered: v0.2.33 removed the strata-dsv41 engine. To serve a model package the
+        flake does not carry, set services.strata.package to one assembled over it.";
     };
 
     mtp = lib.mkOption {
       type = types.nullOr types.package;
       default =
-        if deepseek then
+        if qwen4 then
           null
         else
           pkgs.callPackage ../../pkgs/by-name/st/strata-mtp/package.nix strataModelArgs;
       description = "The MTP draft layer the engine speculates with (pkgs/by-name/st/strata-mtp/). It is
         size-independent, so switching services.strata.model keeps it cached, and it is used for the Flash-Next
-        and Gyro sizes only: DeepSeek-V4.1-Flash drafts from the DSpark layer its own pack already holds, so the
-        default is null for a DSV41_* model rather than fetching ~55 GB the engine never reads.";
-    };
-
-    prefillMmq = lib.mkOption {
-      type = types.bool;
-      default = true;
-      example = false;
-      description = "Whether the default package builds the GGML MMQ prompt path, the engine's fused
-        prompt-expert kernels for the prefill. It reaches the engine stage alone, so changing it rebuilds the
-        engine, not the pack.";
+        and Gyro sizes only: the Qwen4-35B-A3B builds draft from the MTP sidecar their own model package
+        carries, so the default is null for QWEN4_35B_A3B_BALANCED rather than fetching ~55 GB the engine
+        never reads.";
     };
 
     port = lib.mkOption {
@@ -397,14 +390,13 @@ in
       default = null;
       example = 32768;
       description = "The context window in tokens: how much one request can hold (the conversation, the files,
-        the tool output). Null: the package's own - 131072 for the Flash-Next and Gyro sizes, and 8192 for a
-        DSV41_* size, the length setup.py checked DeepSeek-V4.1 at. It rewrites --max-context inside the package's
-        own argument list and leaves the rest as they are, so it composes with services.strata.engineArgs, which it
-        is applied after. The sizes setup.py offers are 8192, 32768, 65536, 131072, 204800, 262144, 393216 and
-        524288: the KV cache grows with the context and takes VRAM the resident experts would otherwise hold, and
-        past 131072 the experts plus the cache want more RAM than a 64 GB PC has. Past the 262144 positions the
-        model was trained on this also gets yarn rope scaling, as setup.py writes it; an explicit --rope-scaling in
-        engineArgs is left alone. A DSV41_* size gets no rope scaling - strata-dsv41 has no rope flag at all.";
+        the tool output). Null: the package's own - 131072 for the Qwen4-35B-A3B, Flash-Next and Gyro sizes. It
+        rewrites the family's context flag (--max-context for the main engine, --max-ctx for strata-q4-lite)
+        inside the package's own argument list and leaves the rest as they are, so it composes with
+        services.strata.engineArgs, which it is applied after. Past the 262144 positions the model was trained
+        on, the Flash-Next and Gyro sizes also get yarn rope scaling, as setup.py writes it; an explicit
+        --rope-scaling in engineArgs is left alone. A Qwen4 size gets no rope scaling - its engine has no
+        rope flag at all.";
     };
 
     engineReady = lib.mkOption {
@@ -412,45 +404,9 @@ in
       default = null;
       example = 7200;
       description = "How long the server waits for the engine to say READY before it stops waiting (the config's
-        `engine_ready_s`). Null: the family's number - 3600 for DeepSeek-V4.1-Flash, whose experts and n-gram table
-        are read from the files before the first answer, and the server's 900 for the Flash-Next sizes. Raise it on
-        a slow disk; STRATA_ENGINE_READY_S in services.strata.env does the same thing, and 0 there waits for ever.
-        The wait only delays the first request - it never cancels the load.";
-    };
-
-    keepConversations = lib.mkOption {
-      type = types.nullOr types.bool;
-      default = null;
-      example = true;
-      description = "Whether strata-dsv41 keeps the conversations it has set aside across requests and across runs
-        (STRATA_DS4_SLOT_KEEP). When another request takes the model the displaced conversation's checkpoint goes
-        into the slot folder under services.strata.stateDir and comes back when that conversation returns, so an
-        agent that revisits a prompt does not pay for reading it again. Null: on since v0.2.4.2. Only strata-dsv41
-        reads it, and the folder is named here because the engine's own default, `<pack>/slots`, is a read-only
-        symlink in this package - STRATA_DS4_SLOT_DIR in services.strata.env puts the slots elsewhere. The engine
-        drops slots older than a week and slots belonging to another model.";
-    };
-
-    conversationSlotsGb = lib.mkOption {
-      type = types.nullOr types.ints.positive;
-      default = null;
-      example = 16;
-      description = "How much of the slot folder under services.strata.stateDir the kept conversations may take, in
-        GB (STRATA_DS4_SLOT_GB). Null: the 2 GB the server writes, a few dozen conversations; the engine alone would
-        allow 16. A full folder refuses a new slot rather than evicting an old one, so raise this with
-        services.strata.keepConversations on a busy machine.";
-    };
-
-    autoPinSystemPrompt = lib.mkOption {
-      type = types.nullOr types.bool;
-      default = null;
-      example = true;
-      description = "Whether the server pins the leading system messages of every request (STRATA_DS4_AUTO_PIN). An
-        agent and the sub-agents behind the same system prompt and tools ask the identical start of the prompt, so
-        the next request goes back to a checkpoint there instead of reading it again. Null: on since v0.2.4.2 - it
-        only helps when many requests share one prefix, and a pin costs the engine a little memory. Read by the
-        server process, so it reaches the unit as Environment= rather than through the config's env, and only the
-        DeepSeek engine acts on it.";
+        `engine_ready_s`). Null: the package's own - the server's 900, which fits every family this flake serves at
+        v0.2.33. Raise it on a slow disk; STRATA_ENGINE_READY_S in services.strata.env does the same thing, and 0
+        there waits for ever. The wait only delays the first request - it never cancels the load.";
     };
 
     engineArgs = lib.mkOption {
@@ -584,10 +540,6 @@ in
         Group = cfg.group;
         StateDirectory = "strata";
         ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/strata-server" ] ++ serverArgs);
-        # the server reads this from its own process environment, not from the config it hands the engine
-        Environment = lib.optionals (cfg.autoPinSystemPrompt != null) [
-          "STRATA_DS4_AUTO_PIN=${if cfg.autoPinSystemPrompt then "1" else "0"}"
-        ];
         Restart = "on-failure";
         RestartSec = 10;
         # the card is reached through the kernel driver, so /dev/kfd and /dev/dri stay visible (no

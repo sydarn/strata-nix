@@ -123,7 +123,7 @@ let
         # the tokenizer from the GGUF metadata (tools/strata_tokenizer.py: vocab, merges, the chat template
         # into tokenizer/), and writes index.txt / dense.bin / native_experts.txt / experts.bin (the quantized
         # experts the low-RAM resident mode reads at run time).
-        ${toolsPython}/bin/python3 ${strataTools}/tools/iq_pack.py \
+        ${toolsPython}/bin/python3 ${strataTools}/terminal/tools/iq_pack.py \
           --gguf ${shards}/${shard1} --out $out --experts-bin ${packArgs}
       '';
 in

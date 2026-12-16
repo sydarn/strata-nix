@@ -136,6 +136,9 @@ runCommand "strata-mtp-rt"
     nativeBuildInputs = [ toolsPython ];
     buildInputs = [ mtpData ];
     env.STRATA_GGUF_PY = "${strataLlamaCpp}/gguf-py";
+    # mtp_fetch.py imports strata_control.netpolicy/tls at module level; the tools pin keeps them at
+    # terminal/strata_control beside terminal/tools
+    env.PYTHONPATH = "${strataTools}/terminal";
     env.PYTHONDONTWRITEBYTECODE = "1";
     meta = {
       description = "The Strata MTP draft layer: the ~5 GB of mtp.* tensors extracted from 28 pinned shards of the original BF16 checkpoint (~55 GB), packed Q2_0 and relaid out for the engine";
@@ -150,9 +153,9 @@ runCommand "strata-mtp-rt"
     # tools/mtp_fetch.py's pinned SHA256 table, then packed Q2_0 and relaid out for the engine
     ${toolsPython}/bin/python3 ${mtpLocal} \
       ${mtpData}/model.safetensors.index.json $TMPDIR/mtp \
-      "$(ls ${mtpData}/model-00*.safetensors)" ${strataTools}/tools
-    ${toolsPython}/bin/python3 ${strataTools}/tools/mtp_pack.py --src $TMPDIR/mtp --experts q2_0 \
+      "$(ls ${mtpData}/model-00*.safetensors)" ${strataTools}/terminal/tools
+    ${toolsPython}/bin/python3 ${strataTools}/terminal/tools/mtp_pack.py --src $TMPDIR/mtp --experts q2_0 \
       --out $TMPDIR/mtp/mtp-q2_0.gguf
-    ${toolsPython}/bin/python3 ${strataTools}/tools/mtp_rt.py --gguf $TMPDIR/mtp/mtp-q2_0.gguf --out $out
-    cp ${strataTools}/data/draft_vocab.bin $out/draft_vocab.bin
+    ${toolsPython}/bin/python3 ${strataTools}/terminal/tools/mtp_rt.py --gguf $TMPDIR/mtp/mtp-q2_0.gguf --out $out
+    cp ${strataTools}/terminal/data/draft_vocab.bin $out/draft_vocab.bin
   ''

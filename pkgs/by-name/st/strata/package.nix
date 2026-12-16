@@ -1,69 +1,83 @@
-# Strata: the HIP inference engines, their Python server and the image encoders, assembled over a model
-# package and an MTP draft-layer package. One derivation per stage so the expensive ones cache on their own,
-# and the model and the draft layer are separate packages passed in: an engine release never re-runs the
-# ~67 GB of pack work, and a model change rebuilds nothing compiled.
+# Strata: the inference engines, their Python server and the image encoders, assembled over a model
+# package. One derivation per stage so the expensive ones cache on their own, and the model package is
+# passed in: an engine release never re-runs a model's pack, and a model change rebuilds nothing
+# compiled.
 #
-# One build carries both engines - `strata` for the Flash-Next and Gyro families, `strata-dsv41` for
-# DeepSeek-V4.1-Flash - and the model package's family decides which one the config starts.
+# Since v0.2.33 the source tree is engine/ (the CMake project) + terminal/ (the Python tree), and one
+# build carries the main `strata` engine plus `strata-device`, the Qwen4-35B-A3B shape engine
+# `strata-q4-lite` (engine/src/q4lite, a standalone CMake project) and the two picture readers. The
+# DeepSeek-V4.1-Flash binary (strata-dsv41) is gone upstream: v0.2.33 has no src/dsv41, so the DSV41_*
+# model packages can no longer be served.
 #
-#   pkgs.callPackage ./pkgs/by-name/st/strata/package.nix { hipArchs = [ "gfx1100" "gfx1201" ]; model = pkgs.strata-model-iq3-s; mtp = pkgs.strata-mtp; prefillMmq = false; }
+#   pkgs.callPackage ./pkgs/by-name/st/strata/package.nix { backend = "hip"; hipArchs = [ "gfx1201" ]; model = pkgs.strata-model-qwen4-35b-a3b-balanced; mtp = null; }
 #
-# hipArchs and prefillMmq reach the compiled stages, model and mtp the config and the closure. Pass
-# mtp = null for a family that drafts from its own pack.
+# backend is "hip" (AMD, ROCm from nixpkgs, default) or "cuda" (NVIDIA, cudaPackages): it picks the
+# compiler, the GPU libraries and the architecture list (hipArchs = gfx targets, cudaArchs = sm
+# targets). model and mtp reach the config and the closure: pass mtp = null for the Qwen4 family, whose
+# draft layer ships inside its model package.
 
 {
   lib,
   stdenv,
-  stdenvNoCC,
   runCommand,
   cmake,
   ninja,
-  fetchurl,
   fetchFromGitHub,
   rocmPackages,
+  cudaPackages,
   python3,
+  backend ? "hip",
   hipArchs ? [
     "gfx1100"
     "gfx1151"
     "gfx1201"
   ],
+  cudaArchs ? [
+    "80"
+    "90"
+    "120"
+  ],
   model,
   mtp ? null,
-  prefillMmq ? true,
 }:
 let
   rocm = rocmPackages;
+  cuda = cudaPackages;
 
-  # The repository tag. The engine's own version is a separate number, read out of CMakeLists.txt below and
-  # carried in BUILD.json, because that is what the server compares against a model's minimum.
-  version = "0.2.4.2";
+  backendName =
+    assert lib.assertMsg (
+      backend == "hip" || backend == "cuda"
+    ) "strata: backend must be \"hip\" or \"cuda\", got \"${backend}\"";
+    backend;
+  isHip = backendName == "hip";
 
-  # A ";"-joined string is accepted too, the form CMake and the source's scripts take. The list is validated
-  # by the source's own cmake/hip_backend.cmake: an arch it does not name - gfx1151, the default here,
-  # included - builds with a warning.
-  archList = if builtins.typeOf hipArchs == "string" then lib.splitString ";" hipArchs else hipArchs;
+  # The repository tag. The engine's own version is a separate number, read out of engine/CMakeLists.txt
+  # below and carried in BUILD.json, because that is what the server compares against a model's minimum.
+  version = "0.2.33";
+
+  # A ";"-joined string is accepted too, the form CMake and the source's scripts take. The HIP list is
+  # validated by the source's own engine/cmake/hip_backend.cmake: gfx1100 and gfx1201 (RX 9070 / 9070
+  # XT) by the maintainers, gfx1101 / gfx1200 / gfx1151 by their owners, the rest build with a warning.
+  archList =
+    let
+      raw = if isHip then hipArchs else cudaArchs;
+    in
+    if builtins.typeOf raw == "string" then lib.splitString ";" raw else raw;
   archString = lib.concatStringsSep ";" archList;
 
-  # Pinned to the tag matching version. A tag change means re-pinning the unpacked archive's hash: the first
-  # build reports the mismatch, or use nix-prefetch-url --unpack <archive url>.
+  # Pinned to the tag matching version. A tag change means re-pinning the unpacked archive's hash: the
+  # first build reports the mismatch, or use nix-prefetch-url --unpack <archive url>.
   src = fetchFromGitHub {
     owner = "Niko1221";
     repo = "Strata";
     rev = "v${version}";
-    hash = "sha256-rjkHoWjzXoJQoJ4ArTodNhCmPG2edYo1QeRpI5O3fGk=";
+    hash = "sha256-FDaoW9R0OmXOpItJUHw4pEuYBhMrSedDLF4ggmIyowU=";
   };
 
-  # llama.cpp pinned to the commit CMakeLists.txt's FetchContent default names. -DSTRATA_GGML_DIR points
-  # CMake at the unpacked store path so the sandbox needs no network at configure time, and its gguf-py/ is
-  # what the build-time tools import through STRATA_GGUF_PY.
-  llamaCpp = import ./llama.cpp.nix {
-    inherit fetchurl stdenvNoCC;
-  };
-
-  # What the server imports outside the stdlib: jinja2 (chat templates), regex (the tokenizer), psutil (RAM
-  # telemetry), pillow (formats its own decoder cannot read, converted to PNG), jsonschema (request
-  # response_format) and truststore (the host CA store for HTTPS fetches). rich and textual are absent on
-  # purpose - only the terminal's dashboards import them.
+  # What the server imports outside the stdlib: the runtime set of terminal/requirements.txt (jinja2 chat
+  # templates, regex tokenizer, psutil RAM telemetry, pillow image formats, jsonschema response_format,
+  # truststore host CAs, numpy/pyyaml/tqdm/requests/zstandard for the control and tooling modules). rich
+  # and textual are absent on purpose - only the terminal's dashboards import them.
   python = python3.withPackages (p: [
     p.jinja2
     p.regex
@@ -71,165 +85,237 @@ let
     p.pillow
     p.jsonschema
     p.truststore
+    p.numpy
+    p.pyyaml
+    p.tqdm
+    p.requests
+    p.zstandard
   ]);
 
   # ---- the payload: the model package and the MTP draft layer --------------------------------
   m =
     model.passthru.strata
-      or (throw "the model passed to the Strata package must be one of the strata-model-* packages: it carries no passthru.strata, so the assembly cannot name its shards, its pack or its image encoder");
+      or (throw "the model passed to the Strata package must be one of the strata-model-* packages: it carries no passthru.strata, so the assembly cannot name its files");
 
-  # Decides the engine binary, the config's shape and its flags. A model package with no `family` is a
-  # Flash-Next one.
-  dsv41 = (m.family or "qwen35_ista") == "deepseek41";
+  # The Qwen4-35B-A3B family runs the strata-q4-lite shape engine over its .strata file directly; the
+  # Flash-Next / Gyro families run the main engine over their pack. v0.2.33 has no strata-dsv41.
+  family =
+    let
+      f = m.family or "qwen35_ista";
+    in
+    if f == "deepseek41" then
+      throw "Strata v0.2.33 removed the strata-dsv41 engine: the DSV41_* model packages stay in the tree but cannot be served at this version"
+    else
+      f;
+  isQwen4 = family == "qwen4";
 
   # Refused rather than quietly dropped, so a caller who pairs a draft layer with the wrong family finds out.
   mtpLink =
     if mtp == null then
       ""
-    else if dsv41 then
-      throw "${m.size} is DeepSeek-V4.1-Flash: it drafts from the DSpark layer its pack already holds, so pass mtp = null to the Strata package (services.strata.mtp defaults to null for a DSV41_* model)"
+    else if isQwen4 then
+      throw "${m.size} is Qwen4-35B-A3B: its draft layer (Qwen4-35B-A3B-MTP.strata) ships inside the model package, so pass mtp = null to the Strata package"
     else
       ''
         mkdir -p $out/mtp
         ln -s ${mtp} $out/mtp/rt
       '';
 
-  # Both are the family's numbers as setup.py writes them: it checks DeepSeek-V4.1 at a shorter context, and
-  # names engine_ready_s only for the family whose weights are read from many files (900 is the server's own
-  # default).
-  maxContext = if dsv41 then 8192 else 131072;
-  engineReady = if dsv41 then 3600 else 900;
+  # The context setup.py writes for the family: qwen4_fit.DEFAULT_CONTEXT for a .strata tier, the
+  # Flash-Next default otherwise. The server's own READY default (900) fits both.
+  maxContext = 131072;
+  engineReady = 900;
 
-  # The substitutions below run for both config shapes, and a deepseek41 model package carries none of these
-  # names, so they have to resolve to empty strings rather than nulls.
+  # The substitutions below run for both config shapes, and a Qwen4 model package carries none of the
+  # pack names, so they have to resolve to empty strings rather than nulls.
   orEmpty = v: if v == null then "" else v;
   shard1 = orEmpty (m.shard1 or null);
   plePath = orEmpty (m.ple or null);
   mmprojName = orEmpty (m.mmprojName or null);
+  mtpFile = orEmpty (m.mtpFile or null);
 
-  # The payload links and the staged profile, per family. Nix builds the script text rather than bash testing
-  # it: a `${null}` inside a branch bash would skip is still interpolated. The expert profile is copied out
-  # rather than left in the pack folder, because $out/pack is a symlink into the read-only model package and
-  # the config can only name it with --expert-profile.
+  # The payload links and the staged profile, per family. Nix builds the script text rather than bash
+  # testing it: a `${null}` inside a branch bash would skip is still interpolated. The expert profile is
+  # copied out rather than left in the pack folder, because $out/pack is a symlink into the read-only
+  # model package and the config can only name it with --expert-profile.
   payloadLinks =
-    (lib.optionalString ((m.mmprojDir or null) != null) ''
+    (lib.optionalString (!isQwen4) ''
+      ln -s ${model}/pack $out/pack/${m.packName}
+      mkdir -p $out/data
+      cp ${src}/terminal/data/expert-profile.bin $out/data/
+    '')
+    + (lib.optionalString ((m.mmprojDir or null) != null && !isQwen4) ''
       ln -s ${m.mmprojDir} $out/vision
     '')
-    + mtpLink
-    + (lib.optionalString (!dsv41) ''
-      mkdir -p $out/data
-      cp ${src}/data/expert-profile.bin $out/data/
-    '');
+    + mtpLink;
 
-  # BUILD.json's picture-reader section: the keys setup.py writes for a HIP engine with a GPU reader, and the
-  # server reads vision_archs to decide whether that reader covers the card it found.
-  buildJsonVision = lib.optionalString (!dsv41) ''
+  # BUILD.json's picture-reader section: the keys setup.py writes for a GPU engine with a GPU reader, and
+  # the server reads vision_archs to decide whether that reader covers the card it found. The Qwen4 shape
+  # engine takes no --vision yet, so its config names no reader.
+  buildJsonVision = lib.optionalString (!isQwen4) ''
     "vision": "gpu",
     "vision_archs": [${lib.concatStringsSep ", " (map (a: "\"${a}\"") archList)}],
-    "vision_gpu": "strata-vision-hip",
+    "vision_gpu": "${if isHip then "strata-vision-hip" else "strata-vision-cuda"}",
     "vision_cpu": "strata-vision",
   '';
 
-  # nixpkgs has no single /opt/rocm prefix: each package is its own store path, found by CMake's
-  # find_package(... CONFIG) through CMAKE_PREFIX_PATH. rocBLAS is absent on purpose: CMakeLists.txt finds it
-  # only for the gfx103x solution table and treats "not found" as a status, not an error.
+  # ---- the backend: HIP from rocmPackages, CUDA from cudaPackages ----------------------------
+  # nixpkgs has no single /opt/rocm prefix: each ROCm package is its own store path, found by CMake's
+  # find_package(... CONFIG) through CMAKE_PREFIX_PATH. clr carries the HIP compiler (bin/amdclang++)
+  # and the hip CMake config; rocBLAS stays out of the engine (engine/cmake/backends/hip.cmake treats
+  # "not found" as a status, it is only the gfx103x solution table).
   rocmLibs = [
     rocm.clr
     rocm.hipblas
     rocm.hipblaslt
+    rocm.hipblas-common
     rocm.rocm-core
     rocm.rocm-comgr
     rocm.rocm-runtime
     rocm.hip-common
   ];
-  # The GPU picture reader is the one stage that cannot do without rocBLAS: it links llama.cpp's ggml-hip,
-  # which does find_package(rocblas REQUIRED).
-  visionHipLibs = rocmLibs ++ [ rocm.rocblas ];
-
-  # CMakeLists.txt force-includes include/strata/dsv41/hip_extra.h into every strata-dsv41 source, HIP and
-  # C++ alike, and that header pulls in hipblas.h - whose own header nixpkgs splits into hipblas-common.
-  # Neither arrives through a linked target, so the compiler has to be pointed at both.
-  dsv41Includes = lib.concatMapStringsSep " " (p: "-I${p}/include") [
-    rocm.hipblas
-    rocm.hipblas-common
+  cudaLibs = [
+    cuda.cuda_cudart
+    cuda.libcublas
   ];
+  gpuLibs = if isHip then rocmLibs else cudaLibs;
+  # nvcc's host compiler must be one it supports: the CUDA stages build with cudaPackages.backendStdenv.
+  gpuStdenv = if isHip then stdenv else cuda.backendStdenv;
 
-  cmakeFlags = builtins.concatStringsSep " " [
-    "-DSTRATA_ENABLE_HIP=ON"
-    "-DSTRATA_ENABLE_CUDA=OFF"
+  engineFlags = [
+    "-DCMAKE_BUILD_TYPE=Release"
     "-DSTRATA_BUILD_TESTS=OFF"
-    "-DSTRATA_NATIVE_EXPERTS=ON"
-    # always on: one build then serves either family, and switching families rebuilds the assembly only
-    "-DSTRATA_BUILD_DSV41=ON"
-    # off upstream; needs HIP, and compiles the fused prompt-expert kernels
-    "-DSTRATA_PREFILL_MMQ=${if prefillMmq then "ON" else "OFF"}"
     # the build machine is not the target PC, so no -march=native baked into the store path
     "-DSTRATA_PORTABLE=ON"
-    "-DCMAKE_BUILD_TYPE=Release"
-    "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" rocmLibs}"
-    # the HIP driver, for the .cu sources hip_backend.cmake relabels to the HIP language
-    "-DCMAKE_HIP_COMPILER=${rocm.clr}/bin/amdclang++"
-    "-DCMAKE_HIP_FLAGS='${dsv41Includes}'"
-    "-DCMAKE_CXX_FLAGS='${dsv41Includes}'"
-    # quoted: the ";" list separator is a bash command separator in buildPhase
-    "-DCMAKE_HIP_ARCHITECTURES='${archString}'"
-    # llama.cpp from the store instead of a FetchContent network fetch
-    "-DSTRATA_GGML_DIR=${llamaCpp}"
-    # STRATA_PORTABLE decides ggml-cpu's feature flags, and since v0.2.4.2 CMakeLists.txt additionally forces
-    # GGML_BMI2 off for the dsv41 targets: Zen 1/2 run the PDEP that ggml's IQ1_S/IQ1_M dots use in microcode,
-    # and src/dsv41/ds4_gg_cpu.cpp covers those types with its own rows. Nothing here passes -march/-mcpu:
-    # the AVX-512 and AVX2 kernels carry per-file flags and dispatch at runtime.
-  ];
-
-  # tools/vision is its own CMake project, and its two readers are separate programs so that a PC where the
-  # HIP runtime will not load still has the CPU one to fall back on. MTMD_VIDEO is off: the server sends
-  # still images only, so it needs no ffmpeg. CMake refuses STRATA_VISION_CUDA and STRATA_VISION_HIP in one
-  # build, which is what keeps the CPU reader non-HIP.
-  visionFlags = [
-    "-DCMAKE_BUILD_TYPE=Release"
-    "-DLLAMA_DIR=${llamaCpp}"
-    "-DSTRATA_VISION_CUDA=OFF"
-    "-DSTRATA_PORTABLE=ON"
-    "-DMTMD_VIDEO=OFF"
-  ];
-  visionCmakeFlags = builtins.concatStringsSep " " visionFlags;
-  # the GPU reader: ggml-hip at the pinned commit, for the engine's target list
-  visionHipCmakeFlags = builtins.concatStringsSep " " (
-    visionFlags
-    ++ [
-      "-DSTRATA_VISION_HIP=ON"
-      "-DSTRATA_VISION_HIP_ARCHS='${archString}'"
-      "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" visionHipLibs}"
-      "-DCMAKE_HIP_COMPILER=${rocm.clr}/bin/amdclang++"
-    ]
+    # the optional shape engines this flake never serves
+    "-DSTRATA_BUILD_INKLING=OFF"
+    "-DSTRATA_BUILD_INKLING2=OFF"
+  ]
+  ++ (
+    if isHip then
+      [
+        "-DSTRATA_ENABLE_HIP=ON"
+        "-DSTRATA_ENABLE_CUDA=OFF"
+        # the HIP driver, for the .cu sources hip_backend.cmake relabels to the HIP language
+        "-DCMAKE_HIP_COMPILER=${rocm.clr}/bin/amdclang++"
+        # quoted: the ";" list separator is a bash command separator in buildPhase
+        "-DCMAKE_HIP_ARCHITECTURES='${archString}'"
+        "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" rocmLibs}"
+      ]
+    else
+      [
+        "-DSTRATA_ENABLE_CUDA=ON"
+        "-DSTRATA_ENABLE_HIP=OFF"
+        "-DCMAKE_CUDA_ARCHITECTURES='${archString}'"
+        "-DCUDAToolkit_ROOT=${cuda.cudatoolkit}"
+        "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" ([ cuda.cudatoolkit ] ++ cudaLibs)}"
+      ]
   );
+  cmakeFlags = builtins.concatStringsSep " " engineFlags;
 
-  # ---- the engine: what the HIP target list reaches, together with the GPU picture reader ---------
-  engine = stdenv.mkDerivation {
+  # ---- the engine: what the target list reaches, together with the device probe --------------
+  engine = gpuStdenv.mkDerivation {
     pname = "strata-engine";
     inherit version src;
     nativeBuildInputs = [
       cmake
       ninja
+    ]
+    ++ lib.optionals (!isHip) [
+      cuda.cudatoolkit
+      cuda.cuda_nvcc
     ];
-    # deliberate: stdenv's default configure would run cmake with no flags and hit the network FetchContent,
-    # so everything happens in buildPhase
+    # deliberate: stdenv's default configure would run cmake with no flags, so everything happens in buildPhase
     configurePhase = "true";
     buildPhase = ''
-      cmake -S . -B build -G Ninja ${cmakeFlags}
-      ninja -C build strata strata-device strata-dsv41
+      cmake -S engine -B build -G Ninja ${cmakeFlags}
+      ninja -C build strata strata-device
     '';
     installPhase = ''
       mkdir -p $out/bin
-      for exe in strata strata-device strata-dsv41; do
+      for exe in strata strata-device; do
         install -m 755 build/$exe $out/bin/$exe
       done
     '';
-    # stdenv patches the ROCm store paths into the RPATH here, which is what the engine needs at run time
-    propagatedBuildInputs = rocmLibs;
+    # stdenv patches the GPU store paths into the RPATH here, which is what the engine needs at run time
+    propagatedBuildInputs = gpuLibs;
   };
 
-  # ---- the image encoders: built without a HIP target list, so hipArchs does not rebuild them ------
+  # ---- the Qwen4-35B-A3B shape engine: engine/src/q4lite, a standalone CMake project -----------
+  # Q4LITE_HIP for AMD (the same sources through the hip_compat shim), Q4LITE_CUDA_ARCH for NVIDIA. The
+  # bundled zstd decoder keeps the sandbox network-free and the build independent of the host's libzstd.
+  q4liteFlags = [
+    "-DCMAKE_BUILD_TYPE=Release"
+    "-DQ4LITE_VENDORED_ZSTD=ON"
+  ]
+  ++ (
+    if isHip then
+      [
+        "-DQ4LITE_HIP=ON"
+        "-DQ4LITE_HIP_ARCH='${archString}'"
+        "-DCMAKE_HIP_COMPILER=${rocm.clr}/bin/amdclang++"
+        "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" rocmLibs}"
+      ]
+    else
+      [
+        "-DQ4LITE_CUDA_ARCH='${archString}'"
+        "-DCUDAToolkit_ROOT=${cuda.cudatoolkit}"
+        "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" ([ cuda.cudatoolkit ] ++ cudaLibs)}"
+      ]
+  );
+  q4lite = gpuStdenv.mkDerivation {
+    pname = "strata-q4-lite";
+    inherit version src;
+    nativeBuildInputs = [
+      cmake
+      ninja
+    ]
+    ++ lib.optionals (!isHip) [
+      cuda.cudatoolkit
+      cuda.cuda_nvcc
+    ];
+    configurePhase = "true";
+    buildPhase = ''
+      cmake -S engine/src/q4lite -B build -G Ninja ${builtins.concatStringsSep " " q4liteFlags}
+      ninja -C build strata-q4-lite
+    '';
+    installPhase = ''
+      mkdir -p $out/bin
+      install -m 755 build/strata-q4-lite $out/bin/strata-q4-lite
+    '';
+    propagatedBuildInputs = gpuLibs;
+  };
+
+  # ---- the image encoders: since 0.2.16 Strata's own vision tower, no llama.cpp inside ----------
+  # Built without a GPU target list for the CPU reader, so the arch list does not rebuild it; the GPU
+  # reader (HIP or CUDA, one program) is a separate stage. CMake refuses STRATA_VISION_CUDA and
+  # STRATA_VISION_HIP in one build, which is what keeps the CPU reader non-GPU.
+  visionFlags = [
+    "-DCMAKE_BUILD_TYPE=Release"
+    "-DSTRATA_PORTABLE=ON"
+    "-DSTRATA_VISION_CUDA=OFF"
+    "-DSTRATA_VISION_HIP=OFF"
+  ];
+  visionGpuName = if isHip then "strata-vision-hip" else "strata-vision-cuda";
+  visionGpuFlags =
+    visionFlags
+    ++ (
+      if isHip then
+        [
+          "-DSTRATA_VISION_HIP=ON"
+          "-DSTRATA_VISION_HIP_ARCHS='${archString}'"
+          "-DCMAKE_HIP_COMPILER=${rocm.clr}/bin/amdclang++"
+          "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" rocmLibs}"
+        ]
+      else
+        [
+          "-DSTRATA_VISION_CUDA=ON"
+          "-DCMAKE_CUDA_ARCHITECTURES='${archString}'"
+          "-DCUDAToolkit_ROOT=${cuda.cudatoolkit}"
+          "-DCMAKE_PREFIX_PATH=${lib.makeSearchPath ":" ([ cuda.cudatoolkit ] ++ cudaLibs)}"
+        ]
+    );
+
   visionBin = stdenv.mkDerivation {
     pname = "strata-vision-engine";
     inherit version src;
@@ -239,83 +325,85 @@ let
     ];
     configurePhase = "true";
     buildPhase = ''
-      cmake -S tools/vision -B build-vision -G Ninja ${visionCmakeFlags}
-      ninja -C build-vision strata-vision
+      cmake -S terminal/tools/vision -B build -G Ninja ${builtins.concatStringsSep " " visionFlags}
+      ninja -C build strata-vision
     '';
     installPhase = ''
       mkdir -p $out/bin
-      install -m 755 build-vision/bin/strata-vision $out/bin/strata-vision
+      install -m 755 build/bin/strata-vision $out/bin/strata-vision
     '';
   };
 
-  # The GPU picture reader. Its CMake project forces RUNPATH "$ORIGIN", which stdenv's patching replaces with
-  # the store paths of what it links - propagatedBuildInputs is what puts ROCm in that set.
-  visionHipBin = stdenv.mkDerivation {
-    pname = "strata-vision-hip";
+  # The GPU picture reader: the same project with STRATA_VISION_HIP / STRATA_VISION_CUDA, whose output
+  # is renamed (strata-vision-hip) or installed under the cuda name. propagatedBuildInputs is what puts
+  # the GPU libraries in its RPATH.
+  visionGpu = gpuStdenv.mkDerivation {
+    pname = "strata-vision-gpu";
     inherit version src;
     nativeBuildInputs = [
       cmake
       ninja
+    ]
+    ++ lib.optionals (!isHip) [
+      cuda.cudatoolkit
+      cuda.cuda_nvcc
     ];
     configurePhase = "true";
     buildPhase = ''
-      cmake -S tools/vision -B build-vision -G Ninja ${visionHipCmakeFlags}
-      # the target is still named strata-vision; only its OUTPUT_NAME becomes strata-vision-hip
-      ninja -C build-vision strata-vision
+      cmake -S terminal/tools/vision -B build -G Ninja ${builtins.concatStringsSep " " visionGpuFlags}
+      ninja -C build strata-vision
     '';
     installPhase = ''
       mkdir -p $out/bin
-      install -m 755 build-vision/bin/strata-vision-hip $out/bin/strata-vision-hip
+      install -m 755 build/bin/${
+        if isHip then "strata-vision-hip" else "strata-vision"
+      } $out/bin/${visionGpuName}
     '';
-    propagatedBuildInputs = visionHipLibs;
+    propagatedBuildInputs = gpuLibs;
   };
 
   # The config the server reads. The @...@ tokens are substituted with sed below so the store paths inside
   # the file are dependencies of this derivation rather than text.
-  dsv41Args = [
-    "--pack"
-    "@OUT@/pack/@PACK@"
-    "--max-context"
-    "@MAXCTX@"
-    "--eos"
-    "1"
-    "--dspark"
-    "auto"
-  ]
-  ++ lib.optionals (m.dsparkConf != null) [
-    "--dspark-conf"
-    m.dsparkConf
-  ];
   jsonList =
     items: "[\n        " + lib.concatStringsSep ",\n        " (map (a: "\"${a}\"") items) + "\n      ]";
 
   configJson =
-    if dsv41 then
-      # setup.py's install_dsv41: no --native and no --ple-gguf (the pack's own tensor map names every file,
-      # including the Engram table that stays on disk), no --vision (this family has no picture reader) and no
-      # --mtp (the drafter is packed into the pack, and --dspark auto loads it only when the card can hold it).
-      # --dspark-conf is the drafts' confidence floor the official sets are measured with.
+    if isQwen4 then
+      # setup.py's install_qwen4 for a .strata tier on the standalone host (qwen4_family.engine_args):
+      # --model / --ple-gguf / --max-ctx / --kv int8. The MTP sidecar is a config key the server turns
+      # into --mtp <file> --spec 2 at the start (serve/qwen4_kind.py), and the engine takes no --vision yet.
       ''
         {
-          "exe": "@OUT@/bin/strata-dsv41",
-          "args": ${jsonList dsv41Args},
+          "exe": "@OUT@/bin/strata-q4-lite",
+          "args": ${
+            jsonList [
+              "--model"
+              "@OUT@/models/@MODEL@/@S1@"
+              "--ple-gguf"
+              "@OUT@/models/@MODEL@/@PLE@"
+              "--max-ctx"
+              "@MAXCTX@"
+              "--kv"
+              "int8"
+            ]
+          },
           "cwd": "@OUT@",
-          "tokenizer": "@OUT@/pack/@PACK@/tokenizer",
+          "tokenizer": "@OUT@/models/@MODEL@/tokenizer",
           "model_name": "@MODEL_NAME@",
-          "arch": "deepseek41",
-          "backend": "hip",
+          "arch": "qwen4exp_q4_lite",
+          "backend": "@BACKEND@",
+          "qwen4_mtp": "@OUT@/models/@MODEL@/@MTP@",
+          "qwen4_mtp_mode": "auto",
           "engine_ready_s": @READY@
         }
       ''
     else
-      # setup.py's config shape for the low-RAM resident mode: the experts the GPU does not hold live in RAM,
-      # the PLE n-gram table stays on disk, and the KV cache is int8 at the full context.
-      # Images need both halves: the "vision" section makes the server spawn the encoder, and "--vision" in
-      # args is what makes the engine accept the requests it sends. "exe" is the GPU reader and "cpu_exe" the
-      # fallback the server takes over when it cannot start or the card is outside its target list.
-      # "model" is shard 1, with shard 2 beside it under its published names - how llama.cpp resolves a split
-      # GGUF. No "threads": the encoder takes half the cores, and the target PC's core count is unknown here.
-      # JSON, so nothing in it may be commented.
+      # setup.py's config shape for the low-RAM resident mode: the experts the GPU does not hold live in
+      # RAM, the PLE n-gram table stays on disk, and the KV cache is int8 at the full context. Images
+      # need both halves: the "vision" section makes the server spawn the encoder, and "--vision" in args
+      # is what makes the engine accept the requests it sends. "model" is shard 1, with shard 2 beside it
+      # under its published names - how the engine resolves a split GGUF. JSON, so nothing in it may be
+      # commented.
       ''
         {
           "exe": "@OUT@/bin/strata",
@@ -337,10 +425,10 @@ let
           "cwd": "@OUT@",
           "tokenizer": "@OUT@/pack/@PACK@/tokenizer",
           "model_name": "@MODEL_NAME@",
-          "backend": "hip",
+          "backend": "@BACKEND@",
           "env": { "STRATA_RESIDENT_PIN": "0" },
           "vision": {
-            "exe": "@OUT@/bin/strata-vision-hip",
+            "exe": "@OUT@/bin/${visionGpuName}",
             "cpu_exe": "@OUT@/bin/strata-vision",
             "mmproj": "@OUT@/vision/@MMPROJ@",
             "model": "@OUT@/models/@MODEL@/@S1@",
@@ -350,28 +438,28 @@ let
         }
       '';
 in
-runCommand "strata-${m.size}-${version}"
+runCommand "strata-${m.size}-${version}-${backendName}"
   {
     meta = with lib; {
-      description = "The Strata inference engines (HIP for ${archString}), their Python server and the image encoders, with the ${m.size} model (~${m.download} GB) and its derived tokenizer${
-        if dsv41 then
-          ", whose pack holds the DSpark draft layer and the Engram n-gram table on disk"
+      description = "The Strata ${backendName} engine (${archString}), the Qwen4 shape engine, the Python server and the image encoders, with the ${m.size} model (~${m.download} GB)${
+        if isQwen4 then
+          ": its .strata file, PLE table, MTP draft layer and tokenizer, read in place by strata-q4-lite"
         else
-          ", the MTP draft layer (28 pinned checkpoint shards, ~55 GB) and the mmproj vision encoder (~0.9 GB)"
-      }: the assembly of the stage derivations above and the model and draft-layer packages, whose closure is the whole package";
+          ": its pack, the MTP draft layer (~55 GB) and the mmproj vision encoder (~0.9 GB)"
+      }: the assembly of the stage derivations above and the model package, whose closure is the whole package";
       homepage = "https://github.com/Niko1221/Strata";
       license = licenses.mit;
       platforms = [ "x86_64-linux" ];
-      # `nix run .#strata -- --help` prints the engine's usage without a GPU; which binary that is follows the
-      # model's family.
-      mainProgram = if dsv41 then "strata-dsv41" else "strata";
+      # `nix run .#strata -- --help` prints the engine's usage without a GPU; which binary that is follows
+      # the model's family.
+      mainProgram = if isQwen4 then "strata-q4-lite" else "strata";
     };
     # the compile stages on their own, so a version bump can be checked without the model downloads
     # (nix build .#strata.passthru.engine)
     passthru = {
-      engine = engine;
+      inherit engine q4lite;
       vision = visionBin;
-      visionHip = visionHipBin;
+      visionGpu = visionGpu;
       inherit model mtp;
     };
   }
@@ -379,32 +467,29 @@ runCommand "strata-${m.size}-${version}"
     # serve/server.py resolves symlinks for its ROOT (Path(__file__).resolve().parents[1]), so the Python
     # tree it runs from is real content here; only the payloads are links into their own store paths.
     mkdir -p $out/bin $out/etc/strata $out/models $out/pack
-    cp -a ${src}/serve ${src}/tools ${src}/chat.py ${src}/requirements.txt $out/
-    # serve/ imports these two packages, so they belong to the tree the server runs from
-    cp -a ${src}/strata_control ${src}/strata_cli $out/
+    cp -a ${src}/terminal/serve ${src}/terminal/tools ${src}/terminal/strata_control ${src}/terminal/strata_cli ${src}/terminal/strata.py ${src}/terminal/requirements.txt $out/
     ln -s ${model}/shards $out/models/${m.size}
-    ln -s ${model}/pack $out/pack/${m.packName}
     ${payloadLinks}
     ln -s ${engine}/bin/strata $out/bin/strata
     ln -s ${engine}/bin/strata-device $out/bin/strata-device
-    ln -s ${engine}/bin/strata-dsv41 $out/bin/strata-dsv41
-    # only the families with an mmproj have a picture reader to link: a DeepSeek config names none, and the
-    # GPU reader's rocBLAS would ride along in a package that can never start it.
-    ${lib.optionalString (!dsv41) ''
+    ln -s ${q4lite}/bin/strata-q4-lite $out/bin/strata-q4-lite
+    # only the families with an mmproj have a picture reader to link: a Qwen4 tier names none, and the
+    # GPU reader's BLAS library would ride along in a package that can never start it.
+    ${lib.optionalString (!isQwen4) ''
       ln -s ${visionBin}/bin/strata-vision $out/bin/strata-vision
-      ln -s ${visionHipBin}/bin/strata-vision-hip $out/bin/strata-vision-hip
+      ln -s ${visionGpu}/bin/${visionGpuName} $out/bin/${visionGpuName}
     ''}
 
     cat > $out/etc/strata/strata.json <<'EOF'
     ${configJson}
     EOF
-    sed -i -e "s|@OUT@|$out|" -e "s|@MODEL@|${m.size}|" -e "s|@PACK@|${m.packName}|" -e "s|@MODEL_NAME@|${m.modelName}|" -e "s|@S1@|${shard1}|" -e "s|@PLE@|${plePath}|" -e "s|@MMPROJ@|${mmprojName}|" -e "s|@MAXCTX@|${toString maxContext}|" -e "s|@READY@|${toString engineReady}|" $out/etc/strata/strata.json
+    sed -i -e "s|@OUT@|$out|" -e "s|@MODEL@|${m.size}|" -e "s|@PACK@|${m.packName or m.size}|" -e "s|@MODEL_NAME@|${m.modelName}|" -e "s|@S1@|${shard1}|" -e "s|@PLE@|${plePath}|" -e "s|@MTP@|${mtpFile}|" -e "s|@MMPROJ@|${mmprojName}|" -e "s|@MAXCTX@|${toString maxContext}|" -e "s|@READY@|${toString engineReady}|" -e "s|@BACKEND@|${backendName}|" $out/etc/strata/strata.json
     # "version" is the engine's own number, read out of the source it was built from rather than this
-    # package's version, because the two move apart. setup.py compares it against a model's minimum and reads
-    # up to four components.
-    engineVersion=$(sed -n 's/^[[:space:]]*project(strata VERSION \([0-9.]*\).*/\1/p' ${src}/CMakeLists.txt | head -1)
-    # the same check setup.py makes before writing a config: fail the build rather than ship an engine that
-    # reads a newer pack as noise.
+    # package's version, because the two move apart. setup.py compares it against a model's minimum and
+    # reads up to four components.
+    engineVersion=$(sed -n 's/^[[:space:]]*project(strata VERSION \([0-9.]*\).*/\1/p' ${src}/engine/CMakeLists.txt | head -1)
+    # the same check setup.py makes before writing a config: fail the build rather than ship an engine
+    # that reads a newer pack as noise.
     if [ "$(printf '%s\n%s\n' "$engineVersion" "${m.minEngine}" | sort -V | head -1)" != "${m.minEngine}" ]; then
       echo "the engine is $engineVersion but the ${m.size} pack needs at least ${m.minEngine}" >&2
       exit 1
@@ -412,13 +497,12 @@ runCommand "strata-${m.size}-${version}"
     cat > $out/bin/BUILD.json <<'EOF'
     {
       "version": "@ENGINE_VERSION@",
-      "backend": "hip",
+      "backend": "${backendName}",
       "archs": [${lib.concatStringsSep ", " (map (a: "\"${a}\"") archList)}],
       "model": "${m.size}",
-      "family": "${m.family or "qwen35_ista"}",
-      "engine": "${if dsv41 then "strata-dsv41" else "strata"}",
+      "family": "${family}",
       ${buildJsonVision}
-      "prefill_mmq": ${lib.boolToString prefillMmq}
+      "engine": "${if isQwen4 then "strata-q4-lite" else "strata"}"
     }
     EOF
     sed -i "s|@ENGINE_VERSION@|$engineVersion|" $out/bin/BUILD.json
@@ -427,7 +511,9 @@ runCommand "strata-${m.size}-${version}"
     # Keep them out of the engine derivation: bin/strata is a symlink, so the engine's search beside the
     # executable it was started as resolves into the engine stage's bin, and tables there would silently turn
     # one on.
-    PYTHONDONTWRITEBYTECODE=1 ${python}/bin/python3 ${src}/packaging/stage_tuning.py --stage $out/bin --archs "${archString}" --rocm ${rocm.hipblaslt}
+    ${lib.optionalString isHip ''
+      PYTHONDONTWRITEBYTECODE=1 ${python}/bin/python3 ${src}/tools/packaging/stage_tuning.py --stage $out/bin --archs "${archString}" --rocm ${rocm.hipblaslt}
+    ''}
     # The card is only known at start, so the wrapper asks the server's own chooser which shipped table fits.
     # Opt-in: STRATA_HIPBLASLT_TABLE=on, or "hipblaslt_table": true in the config.
     cat > $out/bin/strata-server <<'EOF'

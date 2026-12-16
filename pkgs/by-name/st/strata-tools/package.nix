@@ -5,9 +5,12 @@
 # byte-identical. So the pack and the MTP extract run this store path instead, and it moves only when one of
 # the files listed below changes - which is the expensive thing to disturb (the pack reads ~68 GB of GGUF).
 #
-# The tree keeps the source's tools/ and data/ layout: tools/_paths.py finds llama.cpp's gguf-py through
-# $STRATA_GGUF_PY, iq_pack.py runs strata_tokenizer.py as a subprocess from beside itself, and the MTP
-# output carries data/draft_vocab.bin, which the engine reads with the draft layer.
+# Since 0.2.16 the source tree is engine/ + terminal/, so the tree below mirrors it: the tools live in
+# terminal/tools/, and tools/_paths.py finds the vendored gguf-py at engine/third_party/strata-gguf-py
+# (the layout it probes: <tree>/terminal/../engine/third_party/...). mtp_fetch.py imports
+# strata_control.netpolicy and strata_control.tls, so those two ride along; the build never calls them.
+# iq_pack.py runs strata_tokenizer.py as a subprocess from beside itself, and the MTP output carries
+# terminal/data/draft_vocab.bin, which the engine reads with the draft layer.
 
 {
   lib,
@@ -15,30 +18,22 @@
   fetchFromGitHub,
 }:
 let
-  # The tag these tools are taken from: the last release that changed what a Qwen or Gyro pack actually
-  # reads. It is not the engine's version and does not move with it - v0.2.3 left every file below
-  # byte-identical except
-  # mtp_fetch.py, which gained strata_control.tls.install() (#3722) for the HTTPS range fetches it does at
-  # install time. The build never downloads through it (strata-mtp reads the pinned shards and uses only the
-  # SHA256 table), and strata_control/ is not in this pruned tree, so importing the v0.2.3 file would fail:
-  # the pin stays where v0.2.1.4 put it and the pack and extract caches survive the release. Moving it later
-  # means copying strata_control/tls.py into this tree beside tools/. v0.2.4 touched
-  # strata_tokenizer.py, which the Flash-Next pack does run, but what it added is the deepseek-v3
-  # pre-tokenizer sequence - a branch taken only for a GGUF whose pre-tokenizer name starts with "deepseek".
-  # A Qwen or Gyro GGUF gets QWEN35_PATTERN from either version, so the packs would be byte-identical and the
-  # pin stays put.
-  version = "0.2.1.4";
+  # The tag these tools are taken from: v0.2.33, the engine release this flake pins. Move it only when a
+  # file below changes; moving it re-runs every Flash-Next and Gyro pack over ~68 GB and the ~55 GB extract
+  # for output that is byte-identical.
+  version = "0.2.33";
   src = fetchFromGitHub {
     owner = "Niko1221";
     repo = "Strata";
     rev = "v${version}";
-    hash = "sha256-lLfTVwKrgJ+2/tH29G6XwR2MwMbOxS7UBgOIthZI7PU=";
+    hash = "sha256-FDaoW9R0OmXOpItJUHw4pEuYBhMrSedDLF4ggmIyowU=";
   };
 
   # The transitive closure of what the build runs: iq_pack.py (which runs strata_tokenizer.py as a
-  # subprocess), the GGUF reader they both import, the gguf-py path helper, and the three MTP scripts -
-  # mtp_fetch.py for the SHA256 table its extractor checks against (#327). Add a file here when a tool
-  # starts importing another one; the build fails with an ImportError until it is listed.
+  # subprocess and imports _paths/gguf_reader), Strata's own GGUF library the packs and the MTP scripts use
+  # (strata_gguf.py + its core/quant modules), and the three MTP scripts - mtp_fetch.py for the SHA256
+  # table its extractor checks against (#327). Add a file here when a tool starts importing another one;
+  # the build fails with an ImportError until it is listed.
   toolsFiles = [
     "_paths.py"
     "gguf_reader.py"
@@ -46,7 +41,16 @@ let
     "mtp_fetch.py"
     "mtp_pack.py"
     "mtp_rt.py"
+    "strata_gguf.py"
+    "strata_gguf_core.py"
+    "strata_quants.py"
+    "strata_quant_tables.py"
     "strata_tokenizer.py"
+  ];
+  controlFiles = [
+    "__init__.py"
+    "netpolicy.py"
+    "tls.py"
   ];
 in
 runCommand "strata-tools-${version}"
@@ -61,7 +65,14 @@ runCommand "strata-tools-${version}"
     passthru.toolsVersion = version;
   }
   ''
-    mkdir -p $out/tools $out/data
-    ${lib.concatMapStringsSep "\n" (f: "cp ${src}/tools/${f} $out/tools/${f}") toolsFiles}
-    cp ${src}/data/draft_vocab.bin $out/data/draft_vocab.bin
+    mkdir -p $out/terminal/tools $out/terminal/strata_control $out/terminal/data $out/engine/third_party
+    ${lib.concatMapStringsSep "\n" (
+      f: "cp ${src}/terminal/tools/${f} $out/terminal/tools/${f}"
+    ) toolsFiles}
+    ${lib.concatMapStringsSep "\n" (
+      f: "cp ${src}/terminal/strata_control/${f} $out/terminal/strata_control/${f}"
+    ) controlFiles}
+    cp ${src}/terminal/data/draft_vocab.bin $out/terminal/data/draft_vocab.bin
+    # the vendored gguf-py tools/_paths.py probes for at <tree>/engine/third_party/strata-gguf-py
+    cp -r ${src}/engine/third_party/strata-gguf-py $out/engine/third_party/strata-gguf-py
   ''
