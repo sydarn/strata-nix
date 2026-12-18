@@ -106,7 +106,8 @@ let
   };
 
   # The config is written at build time, with the package as an input, so the store paths inside it are real
-  # dependencies rather than text read out of the store at eval time and written back out.
+  # dependencies rather than text read out of the store at eval time and written back out. The jq program is
+  # strata-service-config.jq beside this module - a file, not a quoted shell string, so its text needs no escaping.
   confFile =
     pkgs.runCommand "strata-service-config.json"
       {
@@ -126,35 +127,7 @@ let
           --argjson rope '${if qwen4 then "false" else "true"}' \
           --argjson trained '${toString trainedContext}' \
           --argjson ready '${builtins.toJSON cfg.engineReady}' \
-          '# rewrite one flag: drop every occurrence of it and the value that follows it, then append
-           # ours, so a flag repeated in engineArgs cannot win (the engine keeps the last one it sees)
-           def set_arg($name; $val):
-             . as $a
-             | [ range(0; $a | length) as $i
-                 | select($a[$i] != $name and ($i == 0 or $a[$i - 1] != $name))
-                 | $a[$i] ]
-               + [ $name, $val ];
-           # the context flags: the family's context flag (--max-context for the main engine, --max-ctx for
-           # strata-q4-lite), plus the yarn scaling setup.py adds past the trained length unless the args
-           # already choose a rope method. $rope is false for the Qwen4 family, whose engine has no rope flag.
-           def context_args($tokens; $trained; $rope):
-             [ [ $ctxflag, ($tokens | tostring) ] ]
-             + (if $rope and $tokens > $trained and (any(.[]; . == "--rope-scaling") | not)
-                then [ [ "--rope-scaling", "yarn" ], [ "--rope-scale", ($tokens / $trained | tostring) ] ]
-                else []
-                end);
-           def engine_args($base):
-             (if $args != null then $args else ($base.args // []) end)
-             | (if $ctx == null then [] else context_args($ctx; $trained; $rope) end) as $set
-             | reduce $set[] as $kv (.; set_arg($kv[0]; $kv[1]));
-           $base[0]
-             + { cwd: $cwd,
-                 env: (($base[0].env // {}) + $env),
-                 args: engine_args($base[0]) }
-             + (if $model != null then { model_name: $model } else {} end)
-             + (if $roles != null then { gpu_roles: $roles } else {} end)
-             + (if $ready != null then { engine_ready_s: $ready } else {} end)
-             + $extra' > $out
+          --from-file ${./strata-service-config.jq} > $out
       '';
 
   # strata-server passes its own --config first; argparse takes the last one, so this one wins

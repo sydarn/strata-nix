@@ -76,42 +76,86 @@ Use the flake's locked nixpkgs, not `<nixpkgs>`: another nixpkgs means another R
 
 Deploy straight from GitHub, pinned to a specific commit so the service does not move under
 you. The last path element of the input URL is the full commit sha — take it from the repo's
-commits page (`https://github.com/ShadowApex/strata-nix/commits/main`, or
-`git ls-remote https://github.com/ShadowApex/strata-nix.git`), and after changing it refresh the
-lock with `nix flake update strata-nix`. Omit the sha (`github:ShadowApex/strata-nix`) to track
+commits page (`https://github.com/sydarn/strata-nix/commits/main`, or
+`git ls-remote https://github.com/sydarn/strata-nix.git`), and after changing it refresh the
+lock with `nix flake update strata-nix`. Omit the sha (`github:sydarn/strata-nix`) to track
 the default branch instead.
+
+Keep each machine's configuration in its own host file: `flake.nix` only declares the input and
+points every `nixosConfigurations` entry at the machine's file, and the `services.strata.*`
+settings live in that file next to the rest of the host's configuration.
+
+```text
+flake.nix             # inputs + nixosConfigurations, one entry per host
+hosts/mymachine.nix   # this machine's configuration, services.strata included
+```
+
+`flake.nix`:
 
 ```nix
 {
-  inputs.strata-nix.url = "github:ShadowApex/strata-nix/88cd1635eeeb075b01d4622389f01737a1ea3da1"; # pin a commit
-  outputs = { self, nixpkgs, strata-nix }: {
-    nixosConfigurations.mymachine = nixpkgs.lib.nixosSystem {
-      system = "x86_64-linux";
-      modules = [
-        { nixpkgs.config.allowUnfree = true; }
-        strata-nix.nixosModules.strata
-        {
-          services.strata.enable = true;
-          services.strata.backend = "hip";                              # "cuda" for an NVIDIA card
-          services.strata.hipArchs = [ "gfx1100" "gfx1151" "gfx1201" ]; # the card in the machine (gfx1201: RX 9070)
-          services.strata.model = "QWEN4_35B_A3B_BALANCED";           # a size from the table above, e.g. "QWEN4_35B_A3B_ULTRA"
-          services.strata.apiKeyFile = "/run/secrets/strata/apikeys";  # one key per line; or apiKey, or null + environment.STRATA_API_KEY
-        };
-      ];
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
+    strata-nix.url = "github:sydarn/strata-nix/8d07134c20520c0f2ecfd41c3d4e8a2dd54a8a7e"; # pin a commit
+  };
+
+  outputs =
+    { self, nixpkgs, strata-nix, ... }:
+    {
+      nixosConfigurations.mymachine = nixpkgs.lib.nixosSystem {
+        system = "x86_64-linux";
+        modules = [
+          { nixpkgs.config.allowUnfree = true; } # the model files are Qwen-licensed
+          strata-nix.nixosModules.strata         # the service module, imported for every host
+          ./hosts/mymachine.nix                 # the machine itself
+        ];
+      };
+      # another machine: another entry, pointing at its own host file
+      # nixosConfigurations.otherbox = nixpkgs.lib.nixosSystem { ... modules = [ ... ./hosts/otherbox.nix ]; };
     };
+}
+```
+
+`hosts/mymachine.nix`:
+
+```nix
+{ ... }:
+{
+  networking.hostName = "mymachine";
+  # ... the rest of the machine's configuration ...
+
+  services.strata = {
+    enable = true;
+    backend = "hip";                              # "cuda" for an NVIDIA card
+    hipArchs = [ "gfx1100" "gfx1151" "gfx1201" ]; # the card in the machine (gfx1201: RX 9070)
+    model = "QWEN4_35B_A3B_BALANCED";            # a size from the table above, e.g. "QWEN4_35B_A3B_ULTRA"
+    apiKeyFile = "/run/secrets/strata/apikeys"; # one key per line; or apiKey, or null + environment.STRATA_API_KEY
   };
 }
 ```
 
+Then deploy:
+
+```sh
+nixos-rebuild switch --flake .#mymachine   # from the config repo, or on the host itself
+```
+
+A host that does not run the server leaves `services.strata.enable` unset and can drop the
+module from its `modules` list.
+
 `services.strata.apiKeyFile` points at a file of API keys (one per line, e.g. a sops-nix or
 agenix secret under `/run/secrets`): the unit receives it as a systemd credential and exports it as
 `STRATA_API_KEY` at start, so the keys stay out of the Nix store. It is mutually exclusive with
-`services.strata.apiKey`, which puts the key itself in the store.
+`services.strata.apiKey`, which puts the key itself in the store. `apiKeyFile` exists from commit
+`8d07134` on; against an older pin the option does not exist and evaluation fails with
+"The option `services.strata.apiKeyFile' does not exist" — move the pin forward and run
+`nix flake update strata-nix`, or use `apiKey` (or `$STRATA_API_KEY`) on the old one.
 
 The unit runs as the `strata` user with the `render` and `video` groups, keeps `/dev/kfd` and
 `/dev/dri` visible, allows unlimited memlock, and has no start timeout — loading the model takes
 minutes. Its working directory, `/var/lib/strata` (`services.strata.stateDir`), is the only
-writable place. Other useful options: `services.strata.package` (any assembled package),
+writable place. Other useful options, set in the host file the same way: `services.strata.package`
+(any assembled package),
 `services.strata.maxContext`, `services.strata.port`/`host`, `services.strata.gpu` or
 `services.strata.gpuRoles`, `services.strata.env` for anything else the engine reads from the
 environment, and `services.strata.extraConfig` for the config the server reads.
