@@ -51,8 +51,8 @@ let
   modelFile = "Qwen4-35B-A3B-Balanced.strata";
   model = hf modelRemote "ee776ee9d5603d0c61d8242e536235c908ba99a582a9f1a7527a0044216a8044"; # 24,869,666,816 B
   # The PLE n-gram table. setup.py's default for a .strata tier is the Q4 one (qwen4_family.DEFAULT_PLE).
-  pleFile = "Qwen4-35B-A3B-PLE-Q4.gguf";
-  ple = hf pleFile "2d98fe1c307fa80497dfc5e10ac47afddee0154a210f420431fe51831cda2c60"; # 11,520,226,288 B
+  pleFile = "Qwen4-35B-A3B-PLE-Q8_0.gguf";
+  ple = hf pleFile "d40e5a44c5859d1a9c215c219feb1108d212898f8f3b74565703e3147d7bbf56"; # 11,520,226,288 B
   # The MTP draft sidecar, published under its PTQ name.
   mtpRemote = "Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata";
   mtpFile = "Qwen4-35B-A3B-MTP.strata";
