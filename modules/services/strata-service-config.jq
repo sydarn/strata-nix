@@ -1,5 +1,5 @@
 # The jq program the confFile runCommand in strata.nix runs over the package's
-# etc/strata/strata.json; $base, $cwd, $env, $extra, $args, $model, $roles, $ctx,
+# etc/strata/strata.json; $base, $cwd, $log, $env, $extra, $args, $model, $roles, $ctx,
 # $ctxflag, $rope, $trained and $ready are bound by that command's --slurpfile /
 # --arg / --argjson options. Kept in a file rather than a quoted shell string so
 # its text (apostrophes included) needs no escaping.
@@ -28,7 +28,8 @@ def engine_args($base):
 $base[0]
   + { cwd: $cwd,
       env: (($base[0].env // {}) + $env),
-      args: engine_args($base[0]) }
+      args: engine_args($base[0]),
+      log: $log }
   + (if $model != null then { model_name: $model } else {} end)
   + (if $roles != null then { gpu_roles: $roles } else {} end)
   + (if $ready != null then { engine_ready_s: $ready } else {} end)

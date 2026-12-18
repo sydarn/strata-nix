@@ -117,6 +117,7 @@ let
         ${pkgs.jq}/bin/jq -n \
           --slurpfile base ${cfg.package}/etc/strata/strata.json \
           --arg cwd "${cfg.stateDir}" \
+          --arg log "${cfg.stateDir}/strata-engine.log" \
           --argjson env '${builtins.toJSON (perfEnv // cfg.env)}' \
           --argjson extra '${builtins.toJSON (tuningCfg // cfg.extraConfig)}' \
           --argjson args '${builtins.toJSON cfg.engineArgs}' \

@@ -6,9 +6,9 @@
 # Since v0.2.33 the source tree is engine/ (the CMake project) + terminal/ (the Python tree), and one
 # build carries the main `strata` engine plus `strata-device` and the two picture readers. v0.2.34 dropped
 # the Qwen4-35B-A3B shape engine strata-q4-lite: the Qwen4 builds run the main engine over the conversion
-# their model package builds (the dense GGUF, the pack, the expert profile and the draft layer). The
-# DeepSeek-V4.1-Flash binary (strata-dsv41) is gone upstream: v0.2.33 has no src/dsv41, so the DSV41_*
-# model packages can no longer be served.
+# their model package builds (the dense GGUF, the pack, the expert profile and the draft layer), compiled at
+# the q4_lite geometry the shape's kernels are built for. The DeepSeek-V4.1-Flash binary (strata-dsv41) is
+# gone upstream: v0.2.33 has no src/dsv41, so the DSV41_* model packages can no longer be served.
 #
 #   pkgs.callPackage ./pkgs/by-name/st/strata/package.nix { backend = "hip"; hipArchs = [ "gfx1201" ]; model = pkgs.strata-model-qwen4-35b-a3b-balanced; mtp = null; }
 #
@@ -196,6 +196,9 @@ let
     "-DSTRATA_BUILD_INKLING=OFF"
     "-DSTRATA_BUILD_INKLING2=OFF"
   ]
+  # the Qwen4 tiers are the q4_lite geometry: the kernels are compiled for one shape and an engine built for
+  # Flash-Next refuses their GGUF at load; q4_lite also compiles the .strata (Q4S) expert route in
+  ++ lib.optionals isQwen4 [ "-DSTRATA_GEOMETRY=q4_lite" ]
   ++ (
     if isHip then
       [

@@ -107,8 +107,12 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   stays at v0.2.4.2, the last tag with `tools/dsv41/`, for the kept-but-unbuilt DSV41_* packages.
 - v0.2.34 has no `strata-dsv41` and no `strata-q4-lite` in any package (the release notes: all Qwen4
   tiers run the main engine): the engine stage builds `strata` + `strata-device` from `engine/`, and the
-  Qwen4 config's `exe` is the main engine over the conversion its model package builds. The DSV41_*
-  model packages stay in the tree but the assembly throws for `family = "deepseek41"`.
+  Qwen4 config's `exe` is the main engine over the conversion its model package builds. The engine stage
+  compiles it at `-DSTRATA_GEOMETRY=q4_lite` for a Qwen4 model: the kernels are compiled for one geometry
+  (`engine/cmake/strata_geometry.cmake`), a Flash-Next-built engine refuses the Qwen4 GGUF at load
+  (geometry mismatch, exit 1), and q4_lite is what compiles the `.strata` (Q4S) expert route, the loop
+  adapter and the q4_opt paths in. The DSV41_* model packages stay in the tree but the assembly throws for
+  `family = "deepseek41"`.
 - The package passes no `-march`/`-mcpu` for the CPU kernels: `STRATA_PORTABLE=ON` turns off the
   `-march=native` detection, the AVX-512 and AVX2 kernels carry their own per-file `COMPILE_OPTIONS` and
   dispatch at runtime, and stdenv's default `-march=native` would bake the build machine into the store
@@ -234,9 +238,11 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   flake imports nixpkgs with `config.allowUnfree = true` and a consumer's configuration needs the same. The
   engine, the readers and the tools pins stay MIT.
 - The output is read-only: the service can write only to `services.strata.stateDir`
-  (`/var/lib/strata`). The GPU is reached through the kernel driver, so the unit
-  keeps `/dev/kfd` and `/dev/dri` visible (no `PrivateDevices`), needs the
-  `render`/`video` groups and unlimited memlock, and has no start timeout.
+  (`/var/lib/strata`). The service's generated config adds a `log` key under `stateDir`
+  (`strata-engine.log`), the engine's stderr - its reason for any start failure, which the server's
+  EngineDied then quotes - instead of `/dev/null`; `extraConfig.log = null` turns it off. The GPU is
+  reached through the kernel driver, so the unit keeps `/dev/kfd` and `/dev/dri` visible (no
+  `PrivateDevices`), needs the `render`/`video` groups and unlimited memlock, and has no start timeout.
 - `x86_64-linux` only: the flake defines no other system and the package's
   `platforms` say so.
 
