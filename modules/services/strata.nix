@@ -5,12 +5,13 @@
 # the flake (nixosModules.strata), then:
 #
 #   services.strata.enable = true;
-#   services.strata.apiKey = "a long random secret";   # or environment.STRATA_API_KEY
-#   services.strata.host = "0.0.0.0";                  # only if other devices should reach it
+#   services.strata.apiKeyFile = "/run/secrets/strata/apikeys";  # or apiKey, or environment.STRATA_API_KEY
+#   services.strata.host = "0.0.0.0";                           # only if other devices should reach it
 #
 # A keyless server answers only requests whose Host is a loopback name (DNS-rebinding protection), so one
 # reached under another name needs extraConfig.allowed_hosts = [ "that.name" ]. A key in the Nix config lands
-# in the store, which is why apiKey defaults to null and the server reads $STRATA_API_KEY.
+# in the store, which is why apiKey defaults to null: give services.strata.apiKeyFile instead (one key per
+# line, read at start through a systemd credential) and the server reads $STRATA_API_KEY.
 
 {
   config,
@@ -45,6 +46,10 @@ let
   modelPackages = {
     QWEN4_35B_A3B_BALANCED = {
       package = "strata-model-qwen4-35b-a3b-balanced";
+      family = "qwen4";
+    };
+    QWEN4_35B_A3B_ULTRA = {
+      package = "strata-model-qwen4-35b-a3b-ultra";
       family = "qwen4";
     };
     Q2_0 = {
@@ -174,6 +179,28 @@ let
     (toString cfg.gpu)
   ]
   ++ cfg.extraArgs;
+
+  # With services.strata.apiKeyFile the unit gets the file as a systemd credential (LoadCredential below),
+  # and this wrapper reads it at start and exports STRATA_API_KEY - the server's own alternative to
+  # --api-key - so the key never enters the Nix store or the unit's command line. The file holds one key
+  # per line; the server takes several keys as a comma-separated list (key_list).
+  apiKeyWrapper = pkgs.writeShellScript "strata-server-apikey" ''
+    keys=""
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="''${line%$'\r'}"
+      line="''${line#"''${line%%[![:space:]]*}"}"
+      line="''${line%"''${line##*[![:space:]]}"}"
+      [ -n "$line" ] && keys="''${keys:+$keys,}$line"
+    done < "$CREDENTIALS_DIRECTORY/apikeys"
+    if [ -z "$keys" ]; then
+      echo "strata: $CREDENTIALS_DIRECTORY/apikeys holds no API key" >&2
+      exit 1
+    fi
+    export STRATA_API_KEY="$keys"
+    exec ${cfg.package}/bin/strata-server "$@"
+  '';
+
+  execProgram = if cfg.apiKeyFile != null then apiKeyWrapper else "${cfg.package}/bin/strata-server";
 in
 {
   options.services.strata = {
@@ -243,7 +270,8 @@ in
         pkgs/by-name/st/strata-model-<size>/, carrying that size's pinned files (the pack and tokenizer cut
         from the GGUF shards, or the Qwen4 .strata file with its PLE table, MTP sidecar and tokenizer) - so
         switching size keeps the engines and both picture readers cached. QWEN4_35B_A3B_BALANCED wants a 24 GB card
-        (on a smaller one the experts that do not fit run from system RAM) and ~37 GB of disk; the older sizes
+        (on a smaller one the experts that do not fit run from system RAM) and ~37 GB of disk; QWEN4_35B_A3B_ULTRA,
+        the best quality of the two, wants a card of 32 GB or more and ~40 GB of disk; the older sizes
         want IQ2_XS 48 GB of RAM, IQ3_XXS 60, IQ3_S 62, Gyro-S 27.6 and Gyro-M 35 of VRAM and RAM together. The
         DSV41_* sizes are not offered: v0.2.33 removed the strata-dsv41 engine. To serve a model package the
         flake does not carry, set services.strata.package to one assembled over it.";
@@ -259,7 +287,7 @@ in
       description = "The MTP draft layer the engine speculates with (pkgs/by-name/st/strata-mtp/). It is
         size-independent, so switching services.strata.model keeps it cached, and it is used for the Flash-Next
         and Gyro sizes only: the Qwen4-35B-A3B builds draft from the MTP sidecar their own model package
-        carries, so the default is null for QWEN4_35B_A3B_BALANCED rather than fetching ~55 GB the engine
+        carries, so the default is null for them rather than fetching ~55 GB the engine
         never reads.";
     };
 
@@ -330,7 +358,19 @@ in
       example = "a long random secret";
       description = "The key required on /v1/* (Authorization: Bearer or x-api-key). Null: the server
         uses $STRATA_API_KEY from the service environment instead, which is how to keep the key out of
-        the Nix configuration.";
+        the Nix configuration. Mutually exclusive with services.strata.apiKeyFile; prefer that one, so
+        the key stays out of the store.";
+    };
+
+    apiKeyFile = lib.mkOption {
+      type = types.nullOr types.path;
+      default = null;
+      example = "/run/secrets/strata/apikeys";
+      description = "A file with the API keys the server requires, one key per line (the server takes
+        several as a comma-separated list). The unit receives it as a systemd credential
+        (LoadCredential) and a wrapper exports it as STRATA_API_KEY at start, so the keys never
+        enter the Nix store - point this at a secret managed outside the configuration, e.g. a
+        sops-nix or agenix path under /run/secrets. Mutually exclusive with services.strata.apiKey.";
     };
 
     gpu = lib.mkOption {
@@ -503,8 +543,14 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(cfg.apiKey != null && cfg.apiKeyFile != null);
+        message = "services.strata.apiKey and services.strata.apiKeyFile are both set: keep one of the two - apiKeyFile is the one that keeps the key out of the Nix store.";
+      }
+    ]
     # a gpu_roles the server cannot read is ignored rather than refused, so the shape is checked here
-    assertions = lib.optionals (cfg.gpuRoles != null) [
+    ++ lib.optionals (cfg.gpuRoles != null) [
       {
         assertion = cfg.gpu == null;
         message = "services.strata.gpu and services.strata.gpuRoles both choose cards, and --gpu wins: the server reads a card list it did not write as the person's order and ignores the roles. Keep one of the two.";
@@ -539,7 +585,9 @@ in
         User = cfg.user;
         Group = cfg.group;
         StateDirectory = "strata";
-        ExecStart = lib.escapeShellArgs ([ "${cfg.package}/bin/strata-server" ] ++ serverArgs);
+        ExecStart = lib.escapeShellArgs ([ execProgram ] ++ serverArgs);
+        # the API keys file, handed to the wrapper above as a credential under $CREDENTIALS_DIRECTORY
+        LoadCredential = lib.optionals (cfg.apiKeyFile != null) [ "apikeys:${cfg.apiKeyFile}" ];
         Restart = "on-failure";
         RestartSec = 10;
         # the card is reached through the kernel driver, so /dev/kfd and /dev/dri stay visible (no

@@ -51,9 +51,10 @@
 
       # One package per model size (pkgs/by-name/st/strata-model-<size>/): its GGUF shards, the pack cut from
       # shard 1 with the tokenizer derived from its metadata, and the family's image encoder - or, for the
-      # Qwen4-35B-A3B builds, the .strata file itself with the PLE table, the MTP sidecar and the tokenizer, which
-      # strata-q4-lite reads in place with no pack. Keyed by package name, which is also the flake output name
-      # (`nix build .#strata-model-iq3-s`). Each carries its payload description in passthru.strata.
+      # Qwen4-35B-A3B builds (Balanced and Ultra), the .strata file itself with the PLE table, the MTP sidecar
+      # and the tokenizer, which strata-q4-lite reads in place with no pack. Keyed by package name, which is
+      # also the flake output name (`nix build .#strata-model-qwen4-35b-a3b-ultra`). Each carries its payload
+      # description in passthru.strata.
       # The older sizes stay in the tree but are not flake outputs, so nothing builds or downloads them;
       # uncomment a line to build its payload again (the DSV41_* sets additionally need an engine with
       # strata-dsv41, which v0.2.33 no longer has).
@@ -69,6 +70,7 @@
         #strata-model-ds4-iq2-xs = pkgs.callPackage ./pkgs/by-name/st/strata-model-ds4-iq2-xs/package.nix ds4ModelArgs;
         #strata-model-ds4-ud-q8-k-xl = pkgs.callPackage ./pkgs/by-name/st/strata-model-ds4-ud-q8-k-xl/package.nix ds4ModelArgs;
         strata-model-qwen4-35b-a3b-balanced = pkgs.callPackage ./pkgs/by-name/st/strata-model-qwen4-35b-a3b-balanced/package.nix qwen4ModelArgs;
+        strata-model-qwen4-35b-a3b-ultra = pkgs.callPackage ./pkgs/by-name/st/strata-model-qwen4-35b-a3b-ultra/package.nix qwen4ModelArgs;
       };
 
       # The MTP draft layer for the Flash-Next and Gyro sizes: size-independent, pinned to the original

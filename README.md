@@ -21,12 +21,13 @@ Each size is a package of its own (`strata-model-<size>`): its GGUF shards, the 
 tokenizer cut from them, and the image encoder for the family — or, for the Qwen4-35B-A3B
 builds, the `.strata` file with its PLE table, MTP sidecar and tokenizer, which
 `strata-q4-lite` reads in place (no pack). `nix build .#strata-model-qwen4-35b-a3b-balanced`
-builds that payload alone — downloads, no engine — which is how to warm the cache before
-switching a machine over. The default size everywhere is `QWEN4_35B_A3B_BALANCED`.
+(or `...-ultra`) builds that payload alone — downloads, no engine — which is how to warm the
+cache before switching a machine over. The default size everywhere is `QWEN4_35B_A3B_BALANCED`.
 
 | size | download | memory | notes |
 | --- | --- | --- | --- |
 | `QWEN4_35B_A3B_BALANCED` | 36.8 GB | 24 GB card (the rest of the experts run from RAM on a smaller card) | Strata's own `.strata` build, run by `bin/strata-q4-lite`; the default |
+| `QWEN4_35B_A3B_ULTRA` | 40.0 GB | 32 GB card or more (on a smaller one the experts that do not fit run from RAM) | Strata's own `.strata` build, the best quality of the three; run by `bin/strata-q4-lite` |
 | `Q2_0` | 66.4 GB | 48 GB RAM | 2-bit, the fastest; not built by default |
 | `IQ2_XS` | 68.0 GB | 48 GB RAM | 2-bit i-quant, a little better quality, close in speed; not built by default |
 | `IQ3_XXS` | 75.8 GB | 60 GB RAM | 3-bit i-quant, better quality, slower; not built by default |
@@ -73,9 +74,16 @@ Use the flake's locked nixpkgs, not `<nixpkgs>`: another nixpkgs means another R
 
 ## NixOS service
 
+Deploy straight from GitHub, pinned to a specific commit so the service does not move under
+you. The last path element of the input URL is the full commit sha — take it from the repo's
+commits page (`https://github.com/ShadowApex/strata-nix/commits/main`, or
+`git ls-remote https://github.com/ShadowApex/strata-nix.git`), and after changing it refresh the
+lock with `nix flake update strata-nix`. Omit the sha (`github:ShadowApex/strata-nix`) to track
+the default branch instead.
+
 ```nix
 {
-  inputs.strata-nix.url = "github:ShadowApex/strata-nix";
+  inputs.strata-nix.url = "github:ShadowApex/strata-nix/88cd1635eeeb075b01d4622389f01737a1ea3da1"; # pin a commit
   outputs = { self, nixpkgs, strata-nix }: {
     nixosConfigurations.mymachine = nixpkgs.lib.nixosSystem {
       system = "x86_64-linux";
@@ -86,14 +94,19 @@ Use the flake's locked nixpkgs, not `<nixpkgs>`: another nixpkgs means another R
           services.strata.enable = true;
           services.strata.backend = "hip";                              # "cuda" for an NVIDIA card
           services.strata.hipArchs = [ "gfx1100" "gfx1151" "gfx1201" ]; # the card in the machine (gfx1201: RX 9070)
-          services.strata.model = "QWEN4_35B_A3B_BALANCED";           # a size from the table above
-          services.strata.apiKey = "a long random secret";             # or null + environment.STRATA_API_KEY
+          services.strata.model = "QWEN4_35B_A3B_BALANCED";           # a size from the table above, e.g. "QWEN4_35B_A3B_ULTRA"
+          services.strata.apiKeyFile = "/run/secrets/strata/apikeys";  # one key per line; or apiKey, or null + environment.STRATA_API_KEY
         };
       ];
     };
   };
 }
 ```
+
+`services.strata.apiKeyFile` points at a file of API keys (one per line, e.g. a sops-nix or
+agenix secret under `/run/secrets`): the unit receives it as a systemd credential and exports it as
+`STRATA_API_KEY` at start, so the keys stay out of the Nix store. It is mutually exclusive with
+`services.strata.apiKey`, which puts the key itself in the store.
 
 The unit runs as the `strata` user with the `render` and `video` groups, keeps `/dev/kfd` and
 `/dev/dri` visible, allows unlimited memlock, and has no start timeout — loading the model takes
