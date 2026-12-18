@@ -34,10 +34,10 @@ flake.nix                          # wires the pins together and exposes package
 pkgs/by-name/st/strata/            # the engines and the assembly, in nixpkgs' by-name layout (this directory is what would move to nixpkgs)
   package.nix                      # the source pin, the builds, and the config the server reads; backend, hipArchs, cudaArchs, model and mtp are its parameters
   llama.cpp.nix                    # pinned llama.cpp, source-only store path, named in STRATA_GGUF_PY by the old GGUF model packages (since 0.2.16 the engine and tools vendor their own ggml/gguf-py)
-pkgs/by-name/st/strata-tools/      # the pinned Strata tools tree (terminal/tools/ + the vendored gguf-py) the Flash-Next and Gyro packs and the draft-layer extract run, at its own rev
+pkgs/by-name/st/strata-tools/      # the pinned Strata tools tree (terminal/tools/ + the vendored gguf-py) the packs, the Qwen4 main-route conversion and the draft-layer extract run, at its own rev
 pkgs/by-name/st/strata-dsv41-tools/  # the same at 0.2.4.2, pruned to tools/dsv41: the DeepSeek packs (kept for the unbuilt DSV41_* packages; 0.2.33 has no tools/dsv41)
 pkgs/by-name/st/strata-mtp/        # the MTP draft layer: the pinned checkpoint shards plus the extract
-pkgs/by-name/st/strata-model-<size>/  # one per size: qwen4-35b-a3b-balanced (the .strata file, PLE table, MTP sidecar, tokenizer - no pack) and the older GGUF sizes (iq2-xs, q2-0, iq3-xxs, iq3-s, gyro-s, gyro-m, ds4-*): their GGUF files, their pack/tokenizer, their family mmproj
+pkgs/by-name/st/strata-model-<size>/  # one per size: qwen4-35b-a3b-balanced/ultra (the .strata file, PLE table, MTP sidecar - converted for the main engine at build time) and the older GGUF sizes (iq2-xs, q2-0, iq3-xxs, iq3-s, gyro-s, gyro-m, ds4-*): their GGUF files, their pack/tokenizer, their family mmproj
 modules/services/strata.nix        # the services.strata NixOS module (the service as a systemd unit)
 README.md                          # build/run/service usage, and the layout table
 ```
@@ -52,8 +52,7 @@ Python tree the server runs from (`terminal/` copied to the root), symlinks into
 stage derivations and the model package produce. With this output layout:
 
 ```text
-bin/strata            the main engine (HIP or CUDA, per backend)
-bin/strata-q4-lite    the Qwen4-35B-A3B shape engine (engine/src/q4lite), the exe of a qwen4 config
+bin/strata            the main engine (HIP or CUDA, per backend), the exe of every config
 bin/strata-device     the device probe (--list-devices)
 bin/strata-server     the Python server wrapper
 bin/strata-vision     the image encoder (Strata's own vision tower), on the CPU: the fallback reader
@@ -63,10 +62,11 @@ bin/BUILD.json        the engine version, backend, arch list, model size and fam
 bin/tuning/           the hipBLASLt prompt tables matching that version, for the archs that have one (HIP only)
 etc/strata/strata.json  the config the server reads
 pack/<name>           the packed model and the tokenizer derived from its GGUF metadata (symlink); absent for qwen4
-models/<name>         the pinned payload files (symlink); for qwen4 the .strata file, PLE table, MTP sidecar
-                      and tokenizer/ beside it
+main/<build>/         the qwen4 conversion (symlink into the model package): <Tier>.gguf, pack/ (with
+                      tokenizer/), profile.bin, mtp/rt/ — what the qwen4 config names
+models/<name>         the pinned payload files (symlink); for qwen4 the .strata file, PLE table and MTP sidecar
 vision/               the pinned mmproj the image encoder reads (symlink); absent for qwen4
-mtp/rt                the packed MTP draft layer (symlink); absent for qwen4 (its sidecar is in models/)
+mtp/rt                the packed MTP draft layer (symlink); absent for qwen4 (its draft layer is in main/)
 data/expert-profile.bin
 serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
                       the upstream terminal/ Python tree, run from the store (real copies)
@@ -78,7 +78,7 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   `fetchFromGitHub`, pinned to the tag matching `version`. A flake input named
   `strata` once shadowed the derivation built from it inside its own definition
   and recursed; do not reintroduce one.
-- The tag and the engine's version are different numbers: v0.2.33 builds engine 0.1.83, and
+- The tag and the engine's version are different numbers: v0.2.34 builds engine 0.1.84, and
   `bin/BUILD.json` carries the engine's, which the assembly reads out of `engine/CMakeLists.txt`'s
   `project(strata VERSION ...)` rather than hardcoding it. The server reads that file as the engine's
   version, and `setup.py` compares it against per-model minimums, so a hardcoded package version there
@@ -87,7 +87,7 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
 - `configurePhase = "true"` is deliberate: stdenv's default configure would run cmake with no flags, and
   the engine project must be configured with the backend flags in buildPhase (the ggml FetchContent days
   are over — the vendored tree makes a bare configure harmless but still wrong).
-- The build is one derivation per stage so the expensive stages cache on their own. The engine, q4-lite and
+- The build is one derivation per stage so the expensive stages cache on their own. The engine and
   GPU-reader stages must stay `stdenv.mkDerivation`s with `propagatedBuildInputs = gpuLibs` (the ROCm or
   CUDA packages), which is what patches the RPATH; a `runCommand` would not.
 - The pack and the draft-layer extract are not stages of the engine package at all: they live in the model
@@ -96,17 +96,18 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   ~67 GB on every engine release even when the script is byte-identical. Bumping `version` in the engine
   package leaves the model drvPaths, the pack drvPath and the mtp drvPath byte-identical; only the engines,
   the readers and the assembly change. `strata-tools` (v0.2.33) carries the `terminal/tools/` files the
-  Flash-Next and Gyro packs and the checkpoint extract run (`iq_pack.py`, `strata_tokenizer.py`,
-  `gguf_reader.py`, `_paths.py` + the `strata_gguf*` modules, `mtp_*`), plus `terminal/strata_control/`
+  Flash-Next and Gyro packs, the Qwen4 main-route conversion and the checkpoint extract run (`iq_pack.py`,
+  `strata_tokenizer.py`, `exit_with_parent.py`, the `qwen4_*` conversion tools,
+  `gguf_reader.py`, `_paths.py` + the `strata_gguf*` modules, `mtp_*`), plus `terminal/data/`
+  (draft_vocab.bin, qwen4_strp_ranks.bin), `terminal/strata_control/`
   (netpolicy, tls — `mtp_fetch.py` imports them at module level) and the vendored
   `engine/third_party/strata-gguf-py` that `_paths.py` probes for; the tree mirrors the source layout
   (`$out/terminal/...`, `$out/engine/...`) so those relative lookups resolve. The Qwen4 model package runs
-  no pack (strata-q4-lite reads the .strata file in place) and takes no tools pin. `strata-dsv41-tools`
+  its main-route conversion from this pin (v0.2.34 dropped strata-q4-lite). `strata-dsv41-tools`
   stays at v0.2.4.2, the last tag with `tools/dsv41/`, for the kept-but-unbuilt DSV41_* packages.
-- v0.2.33 has no `strata-dsv41`: the DeepSeek engine (`src/dsv41`) is gone upstream, so the engine stage
-  builds `strata` + `strata-device` from `engine/` and the assembly also builds `strata-q4-lite` from the
-  standalone project `engine/src/q4lite` (`-DQ4LITE_HIP=ON -DQ4LITE_HIP_ARCH=...`, or
-  `-DQ4LITE_CUDA_ARCH=...` on CUDA; `-DQ4LITE_VENDORED_ZSTD=ON` keeps the sandbox network-free). The DSV41_*
+- v0.2.34 has no `strata-dsv41` and no `strata-q4-lite` in any package (the release notes: all Qwen4
+  tiers run the main engine): the engine stage builds `strata` + `strata-device` from `engine/`, and the
+  Qwen4 config's `exe` is the main engine over the conversion its model package builds. The DSV41_*
   model packages stay in the tree but the assembly throws for `family = "deepseek41"`.
 - The package passes no `-march`/`-mcpu` for the CPU kernels: `STRATA_PORTABLE=ON` turns off the
   `-march=native` detection, the AVX-512 and AVX2 kernels carry their own per-file `COMPILE_OPTIONS` and
@@ -115,14 +116,22 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   its tests only), so there is no `-DSTRATA_GGML_DIR` and no `FetchContent`: `configurePhase = "true"` plus
   everything in buildPhase is still what keeps configure network-free.
 - The config shape differs per family, and the model package decides it through its contract (`family`
-  and the file names). A Qwen4 config is setup.py's `install_qwen4` for a .strata tier on the standalone
-  host: `exe` at `bin/strata-q4-lite`, `--model`/`--ple-gguf`/`--max-ctx 131072`/`--kv int8` in `args`, the
-  tokenizer folder under `models/<size>/tokenizer`, `arch qwen4exp_q4_lite`, and the MTP sidecar as the
-  config keys `qwen4_mtp` + `qwen4_mtp_mode` (serve/qwen4_kind.py turns them into `--mtp <file> --spec 2` at
-  the start); the q4-lite engine takes no `--vision` yet, so no vision section. A Flash-Next / Gyro config
+  and the file names). A Qwen4 config is setup.py's `install_qwen4_main` for a .strata tier (v0.2.34's
+  main route): `exe` at `bin/strata`, `args` with `--pack`/`--native <Tier>.gguf`/`--native-dense-gguf`
+  /`--ple-gguf`/`--expert-profile` (all inside the model package's `main/<build>/` conversion), the main
+  route's fixed run arguments `--ple-io direct --expert-cache auto --kv-grow --prefill 4096`, `--kv int8`,
+  `--spec 2` and `--max-context 131072`, `arch qwen4exp_q4_lite` (the family's arch name, unchanged on
+  the main route), the tokenizer folder at `main/<build>/pack/tokenizer`, and the draft layer as the
+  config keys `qwen4_mtp` (the `main/<build>/mtp/rt` dir) + `qwen4_mtp_mode: "auto"` + `qwen4_mtp_spec: 2`
+  (serve/qwen4_kind.py turns them into `--mtp <dir>` and the route's own `--spec` at the start, and
+  strips or re-adds `--kv-grow` per card it finds at start — the config names it, the server decides).
+  `drafting: "off"` is what setup writes into every Qwen4 config; it is not the MTP switch (the MTP is
+  the mode word `qwen4_mtp_mode`). No vision section: the model packages
+  fetch no Vision shard. A Flash-Next / Gyro config
   is the resident-mode shape: `--pack`/`--native`/`--ple-gguf`/`--expert-profile`/`--mtp`/`--vision` and
   the `vision` section naming the GPU reader with the CPU one as `cpu_exe`. `--rope-scale`/`--yarn` are
-  main-engine-only: the service writes no rope scaling for a qwen4 config (its `--max-ctx` flag differs, too).
+  main-engine-only: the service writes no rope scaling for a qwen4 config — the model is native to
+  1048576 positions and qwen4_fit never adds rope flags for it.
 - The assembly keeps the `terminal/` Python tree as real copies (`serve/ tools/ strata_control/
   strata_cli/ strata.py requirements.txt`): `serve/server.py` takes `Path(__file__).resolve().parents[1]`
   as its root, so a symlinked `serve/` would point it at the wrong store path. Only the payloads are links,
@@ -163,7 +172,7 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   (`services.strata.hipblasltTable` writes it; a `STRATA_HIPBLASLT_TABLE` environment switch overrides the
   config), because a table changes the prompt's floating-point sums. The engine also searches for `tuning/`
   beside the executable it was started as (`/proc/self/exe`) — keep the tables out of the engine and
-  q4-lite derivations: their `bin/` entries are symlinks in the assembly, so that search resolves to the
+  GPU-reader derivations: their `bin/` entries are symlinks in the assembly, so that search resolves to the
   stage's own bin and staging tables there would silently turn the opt-in on.
 - `backend`, `hipArchs`, `cudaArchs`, `model` and `mtp` are the caller-visible knobs. `backend` is `"hip"`
   (default, ROCm) or `"cuda"` (NVIDIA, `cudaPackages`; the CUDA stages build with
@@ -180,7 +189,9 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   go looking for its siblings. Each model package carries its own pins and exposes `passthru.strata` as the
   contract the assembly reads: `size`, `packName`, `modelName`, `minEngine`, `ram`, `download`,
   `memoryNote`, `shard1`, `ple`, the `shards` store path, plus `family` — and for the GGUF lines the
-  `pack`/`mmprojName`/`mmprojDir` paths, for the qwen4 line `mtpFile`. A model package with no `family` is a
+  `pack`/`mmprojName`/`mmprojDir` paths, for the qwen4 line `mtpFile` and the conversion's `build`
+  (the `main/<build>/` element) and `ggufName` (`<Tier>.gguf`, what `build_of_converted_file` reads).
+  A model package with no `family` is a
   Flash-Next one. The assembly links `${model}/shards` (and `${model}/pack`, `${model}/mmproj` for the GGUF
   lines) and `${mtp}` when given, and fails the build when the engine is older than `minEngine` (setup.py's
   `MIN_ENGINE`). It refuses an `mtp` beside a qwen4 model rather than fetching the 55 GB checkpoint extract the
@@ -195,14 +206,20 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
   so every size pins the same file. Gyro (agentionai's trellis TQ quants) is one GGUF that holds the n-gram
   table, so `--ple-gguf` points at the same file as `--native`, its pack needs `--compat-bf16`, and its
   `experts.bin` is marked v5 with a `hadamard.txt` beside it. The qwen4-35b-a3b-balanced package pins
-  `Qwen4-35B-A3B-Balanced-v3.strata`, `Qwen4-35B-A3B-PLE-Q4.gguf` (setup's default table),
-  `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata` and the four published `tokenizer/` files from
+  `Qwen4-35B-A3B-Balanced-v3.strata`, `Qwen4-35B-A3B-PLE-Q4.gguf` (setup's default table) and
+  `Qwen4-35B-A3B-MTP-ptq-e45bb9529f2e.strata` from
   `strata-engine/Qwen4-35B-A3B-Strata`, all at the revision `strata_control/qwen4_family.py` pins; the
-  Vision shard and the Loop file are opt-in upstream and unused by the q4-lite engine, so they are not
-  fetched. The four tokenizer files are converted at build time by the tools pin's
-  `strata_tokenizer.extract_hf(..., pre="qwen35")` (what setup.py's `qwen4_tokenizer_dir` runs) into the
-  `tokenizer/` dir serve reads (vocab.json, merges.txt, token_type.json, the converted tokenizer.json,
-  chat_template.jinja) — the package takes `strataTools` for that and nothing else.
+  Vision shard and the Loop file are opt-in upstream and unused here, so they are not
+  fetched. The package converts the tier for the main engine at build time, the steps of setup.py's
+  `qwen4_main_prepare` (Q4S_ROT=0): `qwen4_strata_to_gguf.py --strata ... --hf-dir ... --ple-gguf ...`
+  writes the dense half as `<Tier>.gguf` (the experts stay in the .strata, whose absolute path the GGUF
+  carries in `qwen4exp.strata_experts`), `iq_pack.py --compat-bf16` cuts the pack (its `tokenizer/` comes
+  from the converted GGUF via `strata_tokenizer.py`, so the standalone extract_hf step is gone; the four
+  published tokenizer files ride in as the `--hf-dir`, laid out per `qwen4_family.HF_DIR_LAYOUT`),
+  `qwen4_strata_pack_fix.py --q4s --strata ...` rewrites `native_experts.txt` in the v6 Q4S layout,
+  `terminal/data/qwen4_strp_ranks.bin` is the calibrated profile, and `qwen4_mtp_strata_rt.py` builds the
+  draft layer (`mtp/rt/`). The output is `main/<build>/` in the layout `qwen4_family.main_paths` names,
+  and the package takes `strataTools` for the conversion and nothing else.
 - The DSV41_* packages stay in the tree for reference but are commented out of the flake outputs and out of
   the module's `services.strata.model` enum: v0.2.33 removed the engine they need.
 - `llama.cpp.nix` is `import`ed by the flake and the service module and passed to the old GGUF model
@@ -226,7 +243,7 @@ serve/ tools/ strata_control/ strata_cli/ strata.py requirements.txt
 ```sh
 nix build .#strata                 # the HIP assembly: engines + server, plus the model's ~37 GB of downloads
 nix build .#strata-cuda            # the same assembly for NVIDIA (CUDA)
-nix build .#strata.passthru.engine # the compile stages alone (also .q4lite, .vision, .visionGpu): no model downloads
+nix build .#strata.passthru.engine # the compile stages alone (also .vision, .visionGpu): no model downloads
 nix build .#strata --dry-run       # does this change invalidate the derivation? (nothing printed = cached)
 nix run .#strata -- --help         # the engine's usage, from the store (no GPU needed)
 nix flake check --no-build         # eval only: checks the derivations and the NixOS module
@@ -239,8 +256,8 @@ Plain `nix flake check` builds the package, so use `--no-build` for the quick
 check.
 
 A change to a GGUF model package's recipe re-runs its pack over ~67 GB of model data; a change to a pin
-re-downloads. An engine release touches neither: the pack and the extract run the tools pin, and the qwen4
-package runs no pack at all. Check with `--dry-run` before starting a rebuild.
+re-downloads. An engine release touches neither: the packs, the Qwen4 conversion and the extract run the
+tools pin, which is pinned apart from the engine's tag. Check with `--dry-run` before starting a rebuild.
 
 ```sh
 # another card or NVIDIA: backend, hipArchs/cudaArchs are callPackage parameters of the engine package.

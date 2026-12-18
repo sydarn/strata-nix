@@ -4,7 +4,7 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.11";
     # the project source is not an input: the packages fetch it themselves with pkgs.fetchFromGitHub,
-    # pinned to the v0.2.33 tag (the `version` in the engine package; the separate tools pins in
+    # pinned to the v0.2.34 tag (the `version` in the engine package; the separate tools pins in
     # pkgs/by-name/st/strata-tools/ and pkgs/by-name/st/strata-dsv41-tools/ move only when the files their
     # packs run change). To track main or bump the version, change those fetches.
   };
@@ -37,8 +37,9 @@
       modelArgs = {
         inherit strataTools strataLlamaCpp;
       };
-      # The Qwen4 package runs no pack; it converts the tokenizer with strata_tokenizer.py from the tools
-      # pin, so it takes strataTools alone.
+      # The Qwen4 package runs no pack of its own; it converts the .strata tier for the main engine with
+      # the tools pin (the dense GGUF, the pack, the expert profile, the draft layer), so it takes
+      # strataTools alone.
       qwen4ModelArgs = {
         inherit strataTools;
       };
@@ -51,10 +52,10 @@
 
       # One package per model size (pkgs/by-name/st/strata-model-<size>/): its GGUF shards, the pack cut from
       # shard 1 with the tokenizer derived from its metadata, and the family's image encoder - or, for the
-      # Qwen4-35B-A3B builds (Balanced and Ultra), the .strata file itself with the PLE table, the MTP sidecar
-      # and the tokenizer, which strata-q4-lite reads in place with no pack. Keyed by package name, which is
-      # also the flake output name (`nix build .#strata-model-qwen4-35b-a3b-ultra`). Each carries its payload
-      # description in passthru.strata.
+      # Qwen4-35B-A3B builds (Balanced and Ultra), the .strata file itself with the PLE table and the MTP
+      # sidecar, converted for the main engine at build time (v0.2.34 dropped strata-q4-lite). Keyed by
+      # package name, which is also the flake output name (`nix build .#strata-model-qwen4-35b-a3b-ultra`).
+      # Each carries its payload description in passthru.strata.
       # The older sizes stay in the tree but are not flake outputs, so nothing builds or downloads them;
       # uncomment a line to build its payload again (the DSV41_* sets additionally need an engine with
       # strata-dsv41, which v0.2.33 no longer has).

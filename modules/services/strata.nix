@@ -123,7 +123,7 @@ let
           --argjson model '${builtins.toJSON cfg.modelName}' \
           --argjson roles '${builtins.toJSON cfg.gpuRoles}' \
           --argjson ctx '${builtins.toJSON cfg.maxContext}' \
-          --arg ctxflag '${if qwen4 then "--max-ctx" else "--max-context"}' \
+          --arg ctxflag '--max-context' \
           --argjson rope '${if qwen4 then "false" else "true"}' \
           --argjson trained '${toString trainedContext}' \
           --argjson ready '${builtins.toJSON cfg.engineReady}' \
@@ -404,12 +404,11 @@ in
       example = 32768;
       description = "The context window in tokens: how much one request can hold (the conversation, the files,
         the tool output). Null: the package's own - 131072 for the Qwen4-35B-A3B, Flash-Next and Gyro sizes. It
-        rewrites the family's context flag (--max-context for the main engine, --max-ctx for strata-q4-lite)
-        inside the package's own argument list and leaves the rest as they are, so it composes with
-        services.strata.engineArgs, which it is applied after. Past the 262144 positions the model was trained
-        on, the Flash-Next and Gyro sizes also get yarn rope scaling, as setup.py writes it; an explicit
-        --rope-scaling in engineArgs is left alone. A Qwen4 size gets no rope scaling - its engine has no
-        rope flag at all.";
+        rewrites the context flag (--max-context) inside the package's own argument list and leaves the rest as
+        they are, so it composes with services.strata.engineArgs, which it is applied after. Past the 262144
+        positions the model was trained on, the Flash-Next and Gyro sizes also get yarn rope scaling, as
+        setup.py writes it; an explicit --rope-scaling in engineArgs is left alone. A Qwen4 size gets no rope
+        scaling - the model is native to 1048576 positions and no rope flags are ever added for it.";
     };
 
     engineReady = lib.mkOption {
@@ -418,7 +417,7 @@ in
       example = 7200;
       description = "How long the server waits for the engine to say READY before it stops waiting (the config's
         `engine_ready_s`). Null: the package's own - the server's 900, which fits every family this flake serves at
-        v0.2.33. Raise it on a slow disk; STRATA_ENGINE_READY_S in services.strata.env does the same thing, and 0
+        v0.2.34. Raise it on a slow disk; STRATA_ENGINE_READY_S in services.strata.env does the same thing, and 0
         there waits for ever. The wait only delays the first request - it never cancels the load.";
     };
 

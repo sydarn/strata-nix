@@ -1,22 +1,26 @@
-# Strata's own Qwen4-35B-A3B "Ultra" build: the .strata file, the PLE n-gram table, the MTP draft
-# layer and the tokenizer, all pinned from the strata-engine/Qwen4-35B-A3B-Strata repository at the
-# revision setup.py's pins (strata_control/qwen4_family.py FILES / TOKENIZER_FILES) name.
+# Strata's own Qwen4-35B-A3B "Ultra" build: the .strata file, the PLE n-gram table and the MTP draft
+# sidecar, pinned from the strata-engine/Qwen4-35B-A3B-Strata repository at the revision setup.py's pins
+# (strata_control/qwen4_family.py FILES / TOKENIZER_FILES) name. v0.2.34 dropped strata-q4-lite, so the
+# package converts the files for the main `strata` engine at build time, the steps of setup.py's
+# qwen4_main_prepare, with the tools of the strata-tools pin:
+#   qwen4_strata_to_gguf.py (Q4S_ROT=0)   the dense half as a qwen4exp GGUF; the routed experts stay in the
+#                                         .strata, whose path the GGUF carries in qwen4exp.strata_experts
+#   iq_pack.py --compat-bf16              the engine pack; its tokenizer/ is cut from the converted GGUF
+#   qwen4_strata_pack_fix.py --q4s        the pack's native_experts.txt in the v6 Q4S layout
+#   terminal/data/qwen4_strp_ranks.bin    the calibrated expert profile (STRP v1)
+#   qwen4_mtp_strata_rt.py                the draft layer (dense.bin, dense.txt, experts.txt)
 #
 # One by-name package per build, so a build is a package: services.strata.model takes one, and switching
-# build costs the engines, the image readers and the server nothing. Unlike the GGUF lines this package
-# runs no pack: strata-q4-lite reads the .strata file in place (--model), the PLE table with
-# --ple-gguf and the MTP sidecar through the config's qwen4_mtp key. The tokenizer is the one derived
-# step: the four published HF files (tokenizer-hf/) are converted at build time by
-# tools/strata_tokenizer.py's extract_hf (pre "qwen35"), exactly what setup.py's qwen4_tokenizer_dir runs,
-# into the tokenizer/ dir serve reads (vocab.json, merges.txt, token_type.json, the converted
-# tokenizer.json, chat_template.jinja).
+# build costs the engines and the server nothing.
 #
-# The output is one link, so the payload stays in its own store path and the assembly can point at it:
-#   shards/   the files under their local names, plus the converted tokenizer/ beside them (the config's
-#             "tokenizer" names models/<size>/tokenizer, resolved through this link)
+# The output is two links, so the payload and the conversion stay in their own store paths and the assembly
+# can point at each:
+#   shards/   the pinned files under their local names
+#   main/     the conversion, in the layout qwen4_family.main_paths names:
+#             <build>/Ultra.gguf, <build>/pack/, <build>/profile.bin, <build>/mtp/rt/
 #
 # What the assembly needs is in passthru.strata: the size, the local file names, the model_name the API
-# reports, and the first engine version that can read the file.
+# reports, the conversion's <build> element and GGUF name, and the first engine version that can run it.
 
 {
   lib,
@@ -32,6 +36,8 @@ let
   repo = "strata-engine/Qwen4-35B-A3B-Strata";
   rev = "7075570aadec5c33168c9295521d032bc2b83c48"; # 2026-12-10
   size = "qwen4-35b-a3b-ultra";
+  build = "ultra"; # the main/<build>/ element, as main_paths lowercases the build's name
+  ggufName = "Ultra.gguf"; # the converted dense GGUF: <Tier>.gguf is what build_of_converted_file reads
   hf =
     name: sha256:
     fetchurl {
@@ -52,8 +58,9 @@ let
   mtpFile = "Qwen4-35B-A3B-MTP.strata";
   mtp = hf mtpRemote "33251c4b0d37c7f1daae070c85d27636310a097a7353f5595f6e9114a4632248"; # 375,226,368 B
 
-  # The tokenizer folder of the repo (Q4-INTAKE's copies of Qwen/Qwen4-35B-A3B's tokenizer-compat/),
-  # under their published names in a tokenizer-hf/ folder, as published.
+  # The four published tokenizer files (qwen4_family.TOKENIZER_FILES' pins), under their published names.
+  # The converter reads them from the HF_DIR_LAYOUT below; the pack's tokenizer/ is cut from the converted
+  # GGUF by iq_pack.py (strata_tokenizer.py), as on the main route.
   tokenizerRawFiles = {
     "tokenizer.json" =
       hf "tokenizer/tokenizer.json" "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e";
@@ -64,15 +71,51 @@ let
     "generation_config.json" =
       hf "tokenizer/generation_config.json" "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc";
   };
-  tokenizerHf = linkFarm "strata-tokenizer-hf-${size}" (
+  # build_hf_dir's layout, what qwen4_strata_to_gguf.py's --hf-dir expects: the three tokenizer files under
+  # tokenizer-compat/, generation_config.json at the root.
+  tokenizerHf = linkFarm "strata-qwen4-hf-${size}" (
     lib.mapAttrsToList (name: path: {
-      name = "tokenizer/${name}";
+      name = if name == "generation_config.json" then name else "tokenizer-compat/${name}";
       inherit path;
     }) tokenizerRawFiles
   );
 
-  # Python for the tokenizer conversion: strata_tokenizer.py needs only the regex module.
-  toolsPython = python3.withPackages (p: [ p.regex ]);
+  # Python for the conversion: numpy (the reader and the writer), zstandard (the .strata's compressed
+  # sections), pyyaml (the vendored gguf's metadata module) and regex (strata_tokenizer.py, which
+  # iq_pack.py runs as a subprocess).
+  convertPython = python3.withPackages (p: [
+    p.numpy
+    p.zstandard
+    p.pyyaml
+    p.regex
+  ]);
+  tools = "${strataTools}/terminal/tools";
+
+  # The conversion, in the layout qwen4_family.main_paths names under main/<build>/. Q4S_ROT=0 writes the
+  # un-rotated dense tensors, what setup.py's qwen4_main_prepare runs (Q4S_ROT=1 is the Metal variant).
+  conversion =
+    runCommand "strata-qwen4-convert-${size}"
+      {
+        nativeBuildInputs = [ convertPython ];
+        env.PYTHONDONTWRITEBYTECODE = "1";
+        env.PYTHONPATH = "${tools}";
+      }
+      ''
+        mkdir -p $out/${build}
+        cd $out/${build}
+        export Q4S_ROT=0
+        # the dense half as a qwen4exp GGUF: the experts stay in the .strata, whose path the GGUF carries
+        # in qwen4exp.strata_experts; the header carries the tokenizer and the PLE hash tables
+        ${convertPython}/bin/python3 ${tools}/qwen4_strata_to_gguf.py \
+          --strata ${model} --hf-dir ${tokenizerHf} --ple-gguf ${ple} --out ${ggufName}
+        # the engine pack (its tokenizer/ comes from the converted GGUF), then the v6 Q4S expert table
+        ${convertPython}/bin/python3 ${tools}/iq_pack.py --gguf ${ggufName} --out pack --compat-bf16
+        ${convertPython}/bin/python3 ${tools}/qwen4_strata_pack_fix.py pack --q4s --strata ${model}
+        # the calibrated expert profile: the ranks file is the STRP v1 profile write_main_profile copies
+        cp ${strataTools}/terminal/data/qwen4_strp_ranks.bin profile.bin
+        # the draft layer: dense.bin, dense.txt and experts.txt, whose strata_file names the sidecar
+        ${convertPython}/bin/python3 ${tools}/qwen4_mtp_strata_rt.py --strata ${mtp} --out mtp/rt
+      '';
 
   # stdenv `source`s every bare file in buildInputs (its "setup hook" mechanism), so the payload enters as a
   # linkFarm directory, never as bare paths. The interpolation into linkFarm's script is what makes them
@@ -90,27 +133,12 @@ let
       name = mtpFile;
       path = mtp;
     }
-    {
-      name = "tokenizer";
-      path = "${tokenizer}/tokenizer";
-    }
   ]);
-  # The converted tokenizer: extract_hf writes <out>/tokenizer/ from the four published files.
-  tokenizer =
-    runCommand "strata-tokenizer-${size}"
-      {
-        nativeBuildInputs = [ toolsPython ];
-        env.PYTHONDONTWRITEBYTECODE = "1";
-        env.PYTHONPATH = "${strataTools}/terminal/tools";
-      }
-      ''
-        ${toolsPython}/bin/python3 -c "import strata_tokenizer; strata_tokenizer.extract_hf('${tokenizerHf}/tokenizer', '$out', pre='qwen35')"
-      '';
 in
 runCommand "strata-model-${size}"
   {
     meta = {
-      description = "The Strata Qwen4-35B-A3B Ultra model: its pinned .strata file (~28.1 GB), the PLE Q4 table (~11.5 GB), the MTP draft layer and the converted tokenizer (~40.0 GB in all)";
+      description = "The Strata Qwen4-35B-A3B Ultra model: its pinned .strata file (~28.1 GB), the PLE Q4 table (~11.5 GB) and the MTP draft sidecar, converted for the main strata engine (~40.0 GB in all)";
       homepage = "https://huggingface.co/${repo}";
       # Qwen's base model terms, as setup.py records them for the model files
       license = lib.licenses.unfreeRedistributable;
@@ -119,9 +147,9 @@ runCommand "strata-model-${size}"
     # the contract the Strata assembly reads: see the header
     passthru.strata = {
       inherit size;
-      packName = size; # no pack: the name only keys the assembly's derivation
+      packName = size; # the name keys the assembly's pack link
       modelName = size; # qwen4_family.model_key("Ultra")
-      minEngine = "0.1.76"; # the first engine with the q4_lite kernels the .strata tiers need
+      minEngine = "0.1.84"; # the first engine with the Linux HIP grow order (--kv-grow) the main route names
       ram = "32";
       download = "40.0";
       memoryNote = "the best quality of the three builds, made for a 32 GB card or more; on a smaller card the experts that do not fit run from system RAM";
@@ -130,9 +158,11 @@ runCommand "strata-model-${size}"
       ple = pleFile;
       mtpFile = mtpFile;
       inherit shards;
+      inherit build ggufName; # the conversion's place under main/ and the GGUF's name in it
     };
   }
   ''
     mkdir -p $out
     ln -s ${shards} $out/shards
+    ln -s ${conversion} $out/main
   ''

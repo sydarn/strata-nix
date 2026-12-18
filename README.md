@@ -1,6 +1,6 @@
 # strata-nix
 
-A Nix flake that builds [Strata](https://github.com/Niko1221/Strata) v0.2.33 — an OpenAI- and
+A Nix flake that builds [Strata](https://github.com/Niko1221/Strata) v0.2.34 — an OpenAI- and
 Anthropic-compatible model server that runs a large MoE model on one GPU plus system RAM.
 The default backend is AMD HIP (ROCm from nixpkgs; default targets `gfx1100`, `gfx1151`,
 `gfx1201` — `gfx1201` is the Radeon RX 9070 / 9070 XT). NVIDIA is supported too: build with
@@ -19,15 +19,16 @@ allowed. This flake allows it for itself; your own configuration needs
 
 Each size is a package of its own (`strata-model-<size>`): its GGUF shards, the pack and
 tokenizer cut from them, and the image encoder for the family — or, for the Qwen4-35B-A3B
-builds, the `.strata` file with its PLE table, MTP sidecar and tokenizer, which
-`strata-q4-lite` reads in place (no pack). `nix build .#strata-model-qwen4-35b-a3b-balanced`
+builds, the `.strata` file with its PLE table and MTP sidecar, converted for the main engine
+at build time (v0.2.34 dropped the separate `strata-q4-lite` shape engine).
+`nix build .#strata-model-qwen4-35b-a3b-balanced`
 (or `...-ultra`) builds that payload alone — downloads, no engine — which is how to warm the
 cache before switching a machine over. The default size everywhere is `QWEN4_35B_A3B_BALANCED`.
 
 | size | download | memory | notes |
 | --- | --- | --- | --- |
-| `QWEN4_35B_A3B_BALANCED` | 36.8 GB | 24 GB card (the rest of the experts run from RAM on a smaller card) | Strata's own `.strata` build, run by `bin/strata-q4-lite`; the default |
-| `QWEN4_35B_A3B_ULTRA` | 40.0 GB | 32 GB card or more (on a smaller one the experts that do not fit run from RAM) | Strata's own `.strata` build, the best quality of the three; run by `bin/strata-q4-lite` |
+| `QWEN4_35B_A3B_BALANCED` | 36.8 GB | 24 GB card (the rest of the experts run from RAM on a smaller card) | Strata's own `.strata` build, run by the main `strata` engine over the build-time conversion; the default |
+| `QWEN4_35B_A3B_ULTRA` | 40.0 GB | 32 GB card or more (on a smaller one the experts that do not fit run from RAM) | Strata's own `.strata` build, the best quality of the three; same main-engine route |
 | `Q2_0` | 66.4 GB | 48 GB RAM | 2-bit, the fastest; not built by default |
 | `IQ2_XS` | 68.0 GB | 48 GB RAM | 2-bit i-quant, a little better quality, close in speed; not built by default |
 | `IQ3_XXS` | 75.8 GB | 60 GB RAM | 3-bit i-quant, better quality, slower; not built by default |

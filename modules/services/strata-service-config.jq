@@ -12,9 +12,9 @@ def set_arg($name; $val):
       | select($a[$i] != $name and ($i == 0 or $a[$i - 1] != $name))
       | $a[$i] ]
     + [ $name, $val ];
-# the context flags: the family's context flag (--max-context for the main engine, --max-ctx for
-# strata-q4-lite), plus the yarn scaling setup.py adds past the trained length unless the args
-# already choose a rope method. $rope is false for the Qwen4 family, whose engine has no rope flag.
+# the context flags: --max-context, plus the yarn scaling setup.py adds past the trained length unless the
+# args already choose a rope method. $rope is false for the Qwen4 family, whose model is native to its full
+# context and is never rope-scaled.
 def context_args($tokens; $trained; $rope):
   [ [ $ctxflag, ($tokens | tostring) ] ]
   + (if $rope and $tokens > $trained and (any(.[]; . == "--rope-scaling") | not)
