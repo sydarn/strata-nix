@@ -9,8 +9,10 @@
 # terminal/tools/, and tools/_paths.py finds the vendored gguf-py at engine/third_party/strata-gguf-py
 # (the layout it probes: <tree>/terminal/../engine/third_party/...). mtp_fetch.py imports
 # strata_control.netpolicy and strata_control.tls, so those two ride along; the build never calls them.
-# iq_pack.py runs strata_tokenizer.py as a subprocess from beside itself, and the MTP output carries
-# terminal/data/draft_vocab.bin, which the engine reads with the draft layer.
+# iq_pack.py runs strata_tokenizer.py as a subprocess and imports exit_with_parent, and the MTP output
+# carries terminal/data/draft_vocab.bin, which the engine reads with the draft layer. The Qwen4 model
+# packages run the main-route conversion from here too (v0.2.34 dropped strata-q4-lite): the qwen4_*
+# tools below plus terminal/data/qwen4_strp_ranks.bin, the calibrated expert profile.
 
 {
   lib,
@@ -18,9 +20,9 @@
   fetchFromGitHub,
 }:
 let
-  # The tag these tools are taken from: v0.2.33, the engine release this flake pins. Move it only when a
-  # file below changes; moving it re-runs every Flash-Next and Gyro pack over ~68 GB and the ~55 GB extract
-  # for output that is byte-identical.
+  # The tag these tools are taken from. Move it only when a file below changes in a way that changes
+  # output: v0.2.34 changed only qwen4_gguf_meta.py's error path, so the tag stays at v0.2.33 - moving it
+  # re-runs every pack over ~68 GB and the ~55 GB extract for output that is byte-identical.
   version = "0.2.33";
   src = fetchFromGitHub {
     owner = "Niko1221";
@@ -30,17 +32,25 @@ let
   };
 
   # The transitive closure of what the build runs: iq_pack.py (which runs strata_tokenizer.py as a
-  # subprocess and imports _paths/gguf_reader), Strata's own GGUF library the packs and the MTP scripts use
-  # (strata_gguf.py + its core/quant modules), and the three MTP scripts - mtp_fetch.py for the SHA256
-  # table its extractor checks against (#327). Add a file here when a tool starts importing another one;
-  # the build fails with an ImportError until it is listed.
+  # subprocess and imports _paths/gguf_reader/exit_with_parent), Strata's own GGUF library the packs and the
+  # MTP scripts use (strata_gguf.py + its core/quant modules), the three MTP scripts - mtp_fetch.py for the
+  # SHA256 table its extractor checks against (#327) - and the Qwen4 main-route conversion chain
+  # (qwen4_strata_to_gguf.py over qwen4_strata_reader/qwen4_gguf_meta and the vendored gguf,
+  # qwen4_strata_pack_fix.py, qwen4_mtp_strata_rt.py). Add a file here when a tool starts importing another
+  # one; the build fails with an ImportError until it is listed.
   toolsFiles = [
     "_paths.py"
+    "exit_with_parent.py"
     "gguf_reader.py"
     "iq_pack.py"
     "mtp_fetch.py"
     "mtp_pack.py"
     "mtp_rt.py"
+    "qwen4_gguf_meta.py"
+    "qwen4_mtp_strata_rt.py"
+    "qwen4_strata_pack_fix.py"
+    "qwen4_strata_reader.py"
+    "qwen4_strata_to_gguf.py"
     "strata_gguf.py"
     "strata_gguf_core.py"
     "strata_quants.py"
@@ -73,6 +83,7 @@ runCommand "strata-tools-${version}"
       f: "cp ${src}/terminal/strata_control/${f} $out/terminal/strata_control/${f}"
     ) controlFiles}
     cp ${src}/terminal/data/draft_vocab.bin $out/terminal/data/draft_vocab.bin
+    cp ${src}/terminal/data/qwen4_strp_ranks.bin $out/terminal/data/qwen4_strp_ranks.bin
     # the vendored gguf-py tools/_paths.py probes for at <tree>/engine/third_party/strata-gguf-py
     cp -r ${src}/engine/third_party/strata-gguf-py $out/engine/third_party/strata-gguf-py
   ''
